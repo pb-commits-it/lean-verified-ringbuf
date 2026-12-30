@@ -2,6 +2,8 @@
 //! native 32-bit lock-free atomics (for embedded targets such as `thumbv7em-none-eabihf`),
 //! and `loom` model checking.
 
+use core::mem::MaybeUninit;
+
 #[cfg(not(loom))]
 pub(crate) use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -34,45 +36,73 @@ pub(crate) type AtomicIndex = AtomicU64;
 #[cfg(loom)]
 pub(crate) use loom::sync::Arc;
 
-/// Wrapper around `UnsafeCell<T>` providing closure-scoped pointer access.
-/// Under `cfg(loom)`, delegates to `loom::cell::UnsafeCell` for causal data-race tracking.
+/// Array-level `UnsafeCell` storage providing shared read-write provenance across all `CAP`
+/// slots for two-segment contiguous bulk copy and zero-copy slice grants.
 #[cfg(not(loom))]
 #[repr(transparent)]
-pub(crate) struct SlotCell<T>(core::cell::UnsafeCell<T>);
+pub(crate) struct SlotArray<T, const CAP: usize>(core::cell::UnsafeCell<[MaybeUninit<T>; CAP]>);
 
 #[cfg(not(loom))]
-impl<T> SlotCell<T> {
-    pub(crate) const fn new(value: T) -> Self {
-        Self(core::cell::UnsafeCell::new(value))
+impl<T, const CAP: usize> SlotArray<T, CAP> {
+    pub(crate) const fn new_uninit() -> Self {
+        Self(core::cell::UnsafeCell::new(
+            [const { MaybeUninit::uninit() }; CAP],
+        ))
     }
 
     #[inline(always)]
-    pub(crate) fn with_mut_ptr<R>(&self, f: impl FnOnce(*mut T) -> R) -> R {
-        f(self.0.get())
+    pub(crate) fn as_mut_ptr(&self) -> *mut MaybeUninit<T> {
+        self.0.get().cast::<MaybeUninit<T>>()
     }
 
     #[inline(always)]
-    pub(crate) fn with_ptr<R>(&self, f: impl FnOnce(*const T) -> R) -> R {
-        f(self.0.get() as *const T)
+    pub(crate) fn as_ptr(&self) -> *const MaybeUninit<T> {
+        self.0.get().cast::<MaybeUninit<T>>() as *const MaybeUninit<T>
+    }
+
+    #[inline(always)]
+    pub(crate) fn with_slot_mut<R>(
+        &self,
+        idx: usize,
+        f: impl FnOnce(*mut MaybeUninit<T>) -> R,
+    ) -> R {
+        debug_assert!(idx < CAP);
+        // SAFETY: Caller proves `idx < CAP` via power-of-two bitmasking; `as_mut_ptr()`
+        // derives from the array-level `UnsafeCell`, giving valid provenance for all `CAP` slots.
+        f(unsafe { self.as_mut_ptr().add(idx) })
+    }
+
+    #[inline(always)]
+    pub(crate) fn with_slot<R>(&self, idx: usize, f: impl FnOnce(*const MaybeUninit<T>) -> R) -> R {
+        debug_assert!(idx < CAP);
+        // SAFETY: Caller proves `idx < CAP` via power-of-two bitmasking.
+        f(unsafe { self.as_ptr().add(idx) })
     }
 }
 
+/// Per-slot `loom::cell::UnsafeCell` array preserving exhaustive causal race detection under `loom`.
 #[cfg(loom)]
-pub(crate) struct SlotCell<T>(loom::cell::UnsafeCell<T>);
+pub(crate) struct SlotArray<T, const CAP: usize>([loom::cell::UnsafeCell<MaybeUninit<T>>; CAP]);
 
 #[cfg(loom)]
-impl<T> SlotCell<T> {
-    pub(crate) fn new(value: T) -> Self {
-        Self(loom::cell::UnsafeCell::new(value))
+impl<T, const CAP: usize> SlotArray<T, CAP> {
+    pub(crate) fn new_uninit() -> Self {
+        Self(core::array::from_fn(|_| {
+            loom::cell::UnsafeCell::new(MaybeUninit::uninit())
+        }))
     }
 
     #[inline(always)]
-    pub(crate) fn with_mut_ptr<R>(&self, f: impl FnOnce(*mut T) -> R) -> R {
-        self.0.with_mut(f)
+    pub(crate) fn with_slot_mut<R>(
+        &self,
+        idx: usize,
+        f: impl FnOnce(*mut MaybeUninit<T>) -> R,
+    ) -> R {
+        self.0[idx].with_mut(f)
     }
 
     #[inline(always)]
-    pub(crate) fn with_ptr<R>(&self, f: impl FnOnce(*const T) -> R) -> R {
-        self.0.with(f)
+    pub(crate) fn with_slot<R>(&self, idx: usize, f: impl FnOnce(*const MaybeUninit<T>) -> R) -> R {
+        self.0[idx].with(f)
     }
 }

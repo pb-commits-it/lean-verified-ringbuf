@@ -5,13 +5,13 @@
 //!
 //! `Producer` and `Consumer` are `!Sync` (single-producer, single-consumer):
 //!
-//! ```compile_fail
+//! ```compile_fail,E0277
 //! use lean_verified_ringbuf::Producer;
 //! fn assert_sync<T: Sync>() {}
 //! assert_sync::<Producer<'static, u64, 4>>();
 //! ```
 //!
-//! ```compile_fail
+//! ```compile_fail,E0277
 //! use lean_verified_ringbuf::Consumer;
 //! fn assert_sync<T: Sync>() {}
 //! assert_sync::<Consumer<'static, u64, 4>>();
@@ -19,18 +19,68 @@
 //!
 //! `RingStorage<T, CAP>` requires `T: Send` to be `Sync`:
 //!
-//! ```compile_fail
+//! ```compile_fail,E0277
 //! use std::rc::Rc;
 //! use lean_verified_ringbuf::RingStorage;
 //! fn assert_sync<T: Sync>() {}
 //! assert_sync::<RingStorage<Rc<()>, 4>>();
 //! ```
 //!
-//! ```compile_fail
+//! ```compile_fail,E0277
 //! use std::rc::Rc;
 //! use lean_verified_ringbuf::Producer;
 //! fn assert_send<T: Send>() {}
 //! assert_send::<Producer<'static, Rc<()>, 4>>();
+//! ```
+//!
+//! `ReadGrant` and `WriteGrant` are strictly `!Sync` for all `T` (including `!Sync` interior-mutable
+//! element types such as `Cell<u64>`) and `Send` iff `T: Send`:
+//!
+//! ```compile_fail,E0277
+//! use core::cell::Cell;
+//! use lean_verified_ringbuf::ReadGrant;
+//! fn assert_sync<T: Sync>() {}
+//! assert_sync::<ReadGrant<'static, Cell<u64>, 4>>();
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use lean_verified_ringbuf::ReadGrant;
+//! fn assert_sync<T: Sync>() {}
+//! assert_sync::<ReadGrant<'static, u64, 4>>();
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use lean_verified_ringbuf::WriteGrant;
+//! fn assert_sync<T: Sync>() {}
+//! assert_sync::<WriteGrant<'static, u64, 4>>();
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use std::rc::Rc;
+//! use lean_verified_ringbuf::ReadGrant;
+//! fn assert_send<T: Send>() {}
+//! assert_send::<ReadGrant<'static, Rc<()>, 4>>();
+//! ```
+//!
+//! Grants hold an exclusive `&mut` borrow of their endpoint, preventing overlapping mutations:
+//!
+//! ```compile_fail,E0499
+//! use lean_verified_ringbuf::RingStorage;
+//! let mut ring = RingStorage::<u64, 4>::new();
+//! let (mut tx, _rx) = ring.split();
+//! let grant = tx.write_grant(2);
+//! let _ = tx.try_push(1);
+//! drop(grant);
+//! ```
+//!
+//! ```compile_fail,E0499
+//! use lean_verified_ringbuf::RingStorage;
+//! let mut ring = RingStorage::<u64, 4>::new();
+//! let (mut tx, mut rx) = ring.split();
+//! let _ = tx.try_push(1);
+//! let grant = rx.read_grant(1);
+//! let _ = rx.try_pop();
+//! drop(grant);
 //! ```
 #![no_std]
 #![warn(missing_docs)]
@@ -50,6 +100,8 @@ mod owned;
 pub use gcra::AtomicGcra;
 pub use gcra::{gcra_decide_pure, GcraConfig, GcraDecision};
 pub use spsc::{split_static, CachePadded, Consumer, Producer, RingStorage};
+#[cfg(not(loom))]
+pub use spsc::{ReadGrant, WriteGrant};
 
 #[cfg(any(feature = "alloc", loom))]
 pub use owned::{new_spsc, new_spsc_with_initial_index, OwnedConsumer, OwnedProducer};

@@ -1,8 +1,11 @@
+use core::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use lean_verified_ringbuf::{split_static, CachePadded, Consumer, Producer, RingStorage};
+use lean_verified_ringbuf::{
+    split_static, CachePadded, Consumer, Producer, ReadGrant, RingStorage, WriteGrant,
+};
 
 struct DropTracker {
     id: u64,
@@ -182,6 +185,10 @@ fn spsc_layout_and_send_bounds() {
     assert_send::<Producer<'static, u64, 4>>();
     assert_send::<Consumer<'static, u64, 4>>();
     assert_send::<RingStorage<u64, 4>>();
+    assert_send::<WriteGrant<'static, u64, 4>>();
+    assert_send::<WriteGrant<'static, Cell<u64>, 4>>();
+    assert_send::<ReadGrant<'static, u64, 4>>();
+    assert_send::<ReadGrant<'static, Cell<u64>, 4>>();
 }
 
 #[cfg(feature = "alloc")]
@@ -298,4 +305,248 @@ fn spsc_owned_forget_no_ub() {
     drop(rx);
     // OwnedProducer was forgotten so active_halves stays 1 and Arc leaks safely without UB.
     assert_eq!(drops.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn spsc_two_segment_slice_all_start_offsets_wraparound() {
+    const CAP: usize = 8;
+    for offset in 0u64..(CAP as u64 * 2) {
+        let seed = u64::MAX.wrapping_sub(7).wrapping_add(offset);
+        for batch in 0..=CAP {
+            let mut storage = RingStorage::<u64, CAP>::new_with_initial_index(seed);
+            let (mut tx, mut rx) = storage.split();
+
+            let mut src = [0u64; CAP];
+            for (i, slot) in src.iter_mut().enumerate() {
+                *slot = (offset << 8) + i as u64 + 1;
+            }
+            assert_eq!(tx.push_slice(&src[..batch]), batch);
+            let mut dst = [0u64; CAP];
+            assert_eq!(rx.pop_slice(&mut dst[..batch]), batch);
+            assert_eq!(&dst[..batch], &src[..batch]);
+            assert_eq!(rx.readable_len(), 0);
+        }
+    }
+}
+
+#[test]
+fn spsc_write_read_grant_wraparound_and_drop_tracker() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut storage = RingStorage::<DropTracker, 4>::new_with_initial_index(u64::MAX - 1);
+    let (mut tx, mut rx) = storage.split();
+
+    // Advance by 1 so start = 3, forcing a split across slot 3 and slots 0..2.
+    assert!(tx.try_push(DropTracker::new(0, &drops)).is_ok());
+    assert_eq!(rx.try_pop().unwrap().id, 0);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+
+    // Dropping an uncommitted WriteGrant publishes 0 elements.
+    {
+        let mut wg = tx.write_grant(3);
+        assert_eq!(wg.len(), 3);
+        assert!(!wg.is_empty());
+        let (s1, s2) = wg.slices();
+        assert_eq!(s1.len(), 1);
+        assert_eq!(s2.len(), 2);
+    }
+    assert_eq!(rx.readable_len(), 0);
+
+    // Populate via slices() + unsafe commit(3) across two segments.
+    {
+        let mut wg = tx.write_grant(3);
+        let (s1, s2) = wg.slices();
+        s1[0].write(DropTracker::new(10, &drops));
+        s2[0].write(DropTracker::new(20, &drops));
+        s2[1].write(DropTracker::new(30, &drops));
+        // SAFETY: All 3 slots (1 in s1, 2 in s2) were initialized above.
+        unsafe { wg.commit(3) };
+    }
+
+    // Dropping an unreleased ReadGrant leaves elements intact (non-destructive peek).
+    {
+        let rg = rx.read_grant(3);
+        assert_eq!(rg.len(), 3);
+        let (r1, r2) = rg.slices();
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r2.len(), 2);
+        assert_eq!(r1[0].id, 10);
+        assert_eq!(r2[0].id, 20);
+        assert_eq!(r2[1].id, 30);
+    }
+    assert_eq!(rx.readable_len(), 3);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+
+    // Partial release drops only the first 2 elements.
+    {
+        let rg = rx.read_grant(3);
+        rg.release(2);
+    }
+    assert_eq!(drops.load(Ordering::Relaxed), 3);
+    assert_eq!(rx.readable_len(), 1);
+    assert_eq!(rx.try_pop().unwrap().id, 30);
+    assert_eq!(drops.load(Ordering::Relaxed), 4);
+
+    // commit_with populates non-Copy values across wrap-around.
+    let written = tx
+        .write_grant(4)
+        .commit_with(4, |j| DropTracker::new(100 + j as u64, &drops));
+    assert_eq!(written, 4);
+    let rg = rx.read_grant(4);
+    let ids: Vec<u64> = rg
+        .slices()
+        .0
+        .iter()
+        .chain(rg.slices().1.iter())
+        .map(|d| d.id)
+        .collect();
+    assert_eq!(ids, vec![100, 101, 102, 103]);
+    rg.release(4);
+    assert_eq!(drops.load(Ordering::Relaxed), 8);
+}
+
+#[test]
+fn spsc_grant_commit_with_and_release_unwind_safety() {
+    struct PanicOnId {
+        id: u64,
+        drops: Arc<AtomicUsize>,
+    }
+    impl Drop for PanicOnId {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+            if self.id == 1 {
+                panic!("intentional drop panic on id 1");
+            }
+        }
+    }
+
+    // 1. Panicking closure inside WriteGrant::commit_with rolls back slots 0..j cleanly.
+    let drops_w = Arc::new(AtomicUsize::new(0));
+    let mut storage_w = RingStorage::<DropTracker, 4>::new_with_initial_index(u64::MAX - 1);
+    let res_w = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (mut tx, _rx) = storage_w.split();
+        let _ = tx.write_grant(4).commit_with(4, |j| {
+            if j == 2 {
+                panic!("intentional commit_with panic");
+            }
+            DropTracker::new(j as u64, &drops_w)
+        });
+    }));
+    assert!(res_w.is_err());
+    // Slots 0 and 1 were dropped by InitGuard; nothing was published to the ring.
+    assert_eq!(drops_w.load(Ordering::Relaxed), 2);
+    drop(storage_w);
+    assert_eq!(drops_w.load(Ordering::Relaxed), 2);
+
+    // 2. Panicking T::drop inside ReadGrant::release advances head past the panicking slot
+    //    without double-dropping slots 0..=1 and preserves remaining live slots 2..=3.
+    let drops_r = Arc::new(AtomicUsize::new(0));
+    let mut storage_r = RingStorage::<PanicOnId, 4>::new_with_initial_index(u64::MAX - 1);
+    let (mut tx, mut rx) = storage_r.split();
+    for id in 0u64..4 {
+        assert!(tx
+            .try_push(PanicOnId {
+                id,
+                drops: Arc::clone(&drops_r),
+            })
+            .is_ok());
+    }
+    let res_r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let rg = rx.read_grant(3);
+        rg.release(3);
+    }));
+    assert!(res_r.is_err());
+    assert_eq!(drops_r.load(Ordering::Relaxed), 2);
+    assert_eq!(rx.readable_len(), 2);
+    let third = rx.try_pop().unwrap();
+    assert_eq!(third.id, 2);
+    drop(third);
+    assert_eq!(drops_r.load(Ordering::Relaxed), 3);
+    drop(tx);
+    drop(rx);
+    // Remaining slot 3 dropped cleanly once; zero double drops.
+    assert_eq!(drops_r.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn spsc_grant_zst_and_cell_interior_mutability() {
+    // ZST ring grants
+    let mut zst_ring = RingStorage::<(), 4>::new_with_initial_index(u64::MAX - 1);
+    let (mut tx, mut rx) = zst_ring.split();
+    assert_eq!(tx.write_grant(3).commit_copy(&[(), (), ()]), 3);
+    let rg = rx.read_grant(3);
+    assert_eq!(rg.slices().0.len() + rg.slices().1.len(), 3);
+    let mut out = [(); 3];
+    assert_eq!(rg.copy_to_slice(&mut out), 3);
+    rg.release(3);
+    assert_eq!(rx.readable_len(), 0);
+
+    // !Sync interior-mutable Cell<u64> element through single-threaded ReadGrant::slices()
+    let mut cell_ring = RingStorage::<Cell<u64>, 4>::new_with_initial_index(u64::MAX - 1);
+    let (mut tx, mut rx) = cell_ring.split();
+    assert_eq!(
+        tx.write_grant(3)
+            .commit_with(3, |j| Cell::new(j as u64 + 1)),
+        3
+    );
+    {
+        let rg = rx.read_grant(3);
+        let (s1, s2) = rg.slices();
+        for c in s1.iter().chain(s2.iter()) {
+            c.set(c.get() * 10);
+        }
+    }
+    assert_eq!(rx.try_pop().unwrap().into_inner(), 10);
+    assert_eq!(rx.try_pop().unwrap().into_inner(), 20);
+    assert_eq!(rx.try_pop().unwrap().into_inner(), 30);
+}
+
+#[test]
+fn spsc_concurrent_two_thread_grant_streaming() {
+    let mut storage = RingStorage::<u64, 8>::new_with_initial_index(u64::MAX - 3);
+    let (mut tx, mut rx) = storage.split();
+    let total = 96u64;
+
+    thread::scope(|s| {
+        s.spawn(move || {
+            let mut next = 0u64;
+            while next < total {
+                let want = ((total - next) as usize).min(5);
+                let wg = tx.write_grant(want);
+                if wg.is_empty() {
+                    thread::yield_now();
+                    continue;
+                }
+                let mut tmp = [0u64; 5];
+                let n = wg.len();
+                for (j, slot) in tmp[..n].iter_mut().enumerate() {
+                    *slot = next + j as u64;
+                }
+                let committed = wg.commit_copy(&tmp[..n]);
+                next += committed as u64;
+            }
+        });
+
+        let received = s
+            .spawn(move || {
+                let mut out = Vec::with_capacity(total as usize);
+                while out.len() < total as usize {
+                    let rg = rx.read_grant(5);
+                    if rg.is_empty() {
+                        thread::yield_now();
+                        continue;
+                    }
+                    let (a, b) = rg.slices();
+                    out.extend_from_slice(a);
+                    out.extend_from_slice(b);
+                    let n = rg.len();
+                    rg.release(n);
+                }
+                out
+            })
+            .join()
+            .unwrap();
+
+        let expected: Vec<u64> = (0..total).collect();
+        assert_eq!(received, expected);
+    });
 }

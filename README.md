@@ -14,9 +14,9 @@ Lock-free ring buffers and nanosecond rate limiters fail in the corners: `u64::M
 
 This crate closes those gaps across four independent verification layers:
 
-1. **Lean 4.16.0 kernel proofs (`VerifiedRingbuf/*.lean`):** `53` source-written theorems across 4 modules (`BitVecLemmas`: 11, `Spsc`: 16, `Gcra`: 14, `SpecPin`: 12 frozen statement pins; `122` total kernel `thmInfo` constants including Lean-generated equation lemmas) verified by `lake exe verify-axioms` using transitive `Lean.CollectAxioms`, a transitive kernel `isUnsafe` walk, frozen `SpecPin` statement pins, private-declaration checks, and a `debug.skipKernelTC` source guard.
-2. **Exhaustive concurrency model checking (`loom`):** 8 `loom::model` schedules verifying causal `UnsafeCell` non-aliasing, `Acquire`/`Release` visibility across `u64::MAX` wrap-around, slice batching, two-thread concurrent endpoint drops with `0` leaks, and `AtomicGcra` CAS burst enforcement.
-3. **Undefined-behavior & provenance checking (`Miri`):** Both Stacked Borrows and Tree Borrows (`-Zmiri-tree-borrows`) on pinned `nightly-2026-12-22` over `u64::MAX - 3 ..= u64::MAX + 8` wrap-around, `split_static`, re-split after `mem::forget`, panicking `Drop` unwind safety, zero-sized types, and concurrent threads.
+1. **Lean 4.16.0 kernel proofs (`VerifiedRingbuf/*.lean`):** `66` source-written theorems across 4 modules (`BitVecLemmas`: 11, `Spsc`: 25, `Gcra`: 14, `SpecPin`: 16 frozen statement pins; `144` total kernel `thmInfo` constants including Lean-generated equation lemmas) verified by `lake exe verify-axioms` (`32` theorem/pin targets) using transitive `Lean.CollectAxioms`, a transitive kernel `isUnsafe` walk, frozen `SpecPin` statement pins, private-declaration checks, and a `debug.skipKernelTC` source guard.
+2. **Exhaustive concurrency model checking (`loom`):** 10 `loom::model` schedules verifying causal `UnsafeCell` non-aliasing, `Acquire`/`Release` visibility across `u64::MAX` wrap-around, two-segment slice batching, race-free `DiscardGuard` release vs concurrent push on a full ring, two-thread concurrent endpoint drops with `0` leaks, and `AtomicGcra` CAS burst enforcement.
+3. **Undefined-behavior & provenance checking (`Miri`):** Both Stacked Borrows and Tree Borrows (`-Zmiri-tree-borrows`) on pinned `nightly-2026-12-22` over `u64::MAX - 3 ..= u64::MAX + 8` wrap-around, two-segment bulk copy across every start offset, zero-copy `WriteGrant`/`ReadGrant` with `Cell<u64>`, `split_static`, re-split after `mem::forget`, panicking `Drop`/`commit_with`/`release` unwind safety, zero-sized types, and concurrent threads.
 4. **Differential Lean ↔ Rust oracle testing (`spec-diff-runner`):** `10,000` `proptest` traces (`5,000` SPSC + `5,000` GCRA) executed step-by-step against the native compiled Lean executable (`lake exe spec-oracle`) in `0.65 s` with `0` divergence, including per-step verification that every finite `retry_after_ns` admits on retry.
 
 ## Two Subtle GCRA Failure Modes Ruled Out by Formal Proofs
@@ -32,6 +32,10 @@ This crate closes those gaps across four independent verification layers:
 | `Spsc.spsc_producer_batch_disjoint` | `propext, Quot.sound, Classical.choice` | `push_slice_raw` intra-batch & live-slot disjointness |
 | `Spsc.spsc_producer_slot_disjoint_u32` | `propext, Quot.sound, Classical.choice` | Native lock-free `AtomicU32` SPSC indices on 32-bit `thumbv7em-none-eabihf` (ISR-safe, `0` spinlocks) |
 | `Spsc.spsc_fifo_refinement_from` / `spsc_fifo_refinement` | `propext, Quot.sound, Classical.choice` | Masked ring refines bounded FIFO queue for `try_push`, `try_pop`, `push_slice`, `pop_slice` from any seed |
+| `Spsc.spsc_two_segment_bounds` | `propext, Quot.sound, Classical.choice` | In-bounds `ptr::copy_nonoverlapping` and `slice::from_raw_parts(_mut)` for both physical segments |
+| `Spsc.spsc_two_segment_index_bijection` | `propext, Quot.sound, Classical.choice` | Contiguous offsets `start + j` and `j` equal masked `(idx + offset) & MASK` across `u64::MAX -> 0` |
+| `Spsc.spsc_two_segment_disjoint_from_live` | `propext, Quot.sound, Classical.choice` | Concurrent `WriteGrant`/`push_slice` segments disjoint from `ReadGrant`/`pop_slice` live segments & mutually disjoint |
+| `Spsc.spsc_two_segment_push_pop_equiv` | `propext, Quot.sound, Classical.choice` | Two-segment bulk copy refines bounded FIFO `push_slice`/`pop_slice` bit-for-bit |
 | `Gcra.gcra_tat_monotone` | `propext, Quot.sound` | `AtomicGcra::check_and_update` CAS state monotonicity under clock skew & overflow |
 | `Gcra.gcra_overflow_safe` | `propext, Quot.sound, Classical.choice` | Zero wrap-around or saturation loss on every admitted `gcra_decide_pure` step |
 | `Gcra.gcra_retry_after_zero_iff_allowed` | `propext, Quot.sound` | `GcraDecision::retry_after_ns == 0` if and only if `allowed == true` |
@@ -39,7 +43,7 @@ This crate closes those gaps across four independent verification layers:
 | `Gcra.gcra_window_rate_bound_unordered` | `propext, Quot.sound, Classical.choice` | `accepted * T <= (hi - lo) + tau` for arbitrary unordered concurrent CAS linearizations |
 | `Gcra.gcra_window_rate_bound_tight` / `gcra_window_rate_bound` | `propext, Quot.sound, Classical.choice` | `accepted * T <= (t_last - t_first) + tau` over any monotone `UInt64` trace |
 
-All `12` exported theorems are pinned verbatim in `VerifiedRingbuf/SpecPin.lean` so weakening any statement fails the kernel build.
+All `16` exported theorems (`32` theorem/pin targets) are pinned verbatim in `VerifiedRingbuf/SpecPin.lean` so weakening any statement fails the kernel build.
 
 ## Measured Benchmarks (AMD Ryzen 7 9700X, CPU-Only)
 
@@ -65,6 +69,13 @@ static RING: RingStorage<u64, 64> = RingStorage::new();
 let (mut tx, mut rx) = split_static(&RING).expect("claim once");
 assert_eq!(tx.try_push(42), Ok(()));
 assert_eq!(rx.try_pop(), Some(42));
+
+// Zero-copy two-segment write/read grants (both strictly !Sync; dropping without release peeks).
+assert_eq!(tx.write_grant(3).commit_copy(&[10, 20, 30]), 3);
+let rg = rx.read_grant(3);
+let (first, second) = rg.slices();
+assert_eq!(first.len() + second.len(), 3);
+rg.release(3);
 
 // 100% safe (#[forbid(unsafe_code)]) nanosecond GCRA rate limiter (burst 4 at 100 ns interval).
 let cfg = GcraConfig::from_burst(NonZeroU64::new(100).unwrap(), NonZeroU64::new(4).unwrap());

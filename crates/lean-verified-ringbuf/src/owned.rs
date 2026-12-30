@@ -4,6 +4,8 @@ use core::cell::Cell;
 use core::marker::PhantomData;
 
 use crate::spsc::RingStorage;
+#[cfg(not(loom))]
+use crate::spsc::{ReadGrant, WriteGrant};
 use crate::sync::{Arc, Index};
 
 /// Allocates a new heap-backed SPSC ring buffer and returns owned `(Producer, Consumer)` handles.
@@ -59,6 +61,14 @@ impl<T, const CAP: usize> OwnedProducer<T, CAP> {
             .push_slice_raw(&mut self.cached_head, &mut self.cached_tail, src)
     }
 
+    /// Reserves up to `max_len` free writable slots for zero-copy two-segment population.
+    #[cfg(not(loom))]
+    #[inline]
+    pub fn write_grant(&mut self, max_len: usize) -> WriteGrant<'_, T, CAP> {
+        self.storage
+            .write_grant_raw(&mut self.cached_head, &mut self.cached_tail, max_len)
+    }
+
     /// Refreshes the consumer index and returns the number of free slots.
     #[inline]
     pub fn available_slots(&mut self) -> usize {
@@ -97,6 +107,22 @@ impl<T, const CAP: usize> OwnedConsumer<T, CAP> {
     {
         self.storage
             .pop_slice_raw(&mut self.cached_head, &mut self.cached_tail, dst)
+    }
+
+    /// Reserves up to `max_len` readable slots for zero-copy two-segment inspection and release.
+    #[cfg(not(loom))]
+    #[inline]
+    pub fn read_grant(&mut self, max_len: usize) -> ReadGrant<'_, T, CAP> {
+        self.storage
+            .read_grant_raw(&mut self.cached_head, &mut self.cached_tail, max_len)
+    }
+
+    /// Loom test hook exercising `discard_confirmed_raw` directly under `cfg(loom)`.
+    #[cfg(loom)]
+    #[doc(hidden)]
+    pub fn loom_release_discard(&mut self, count: usize) -> usize {
+        self.storage
+            .loom_discard_raw(&mut self.cached_head, &mut self.cached_tail, count)
     }
 
     /// Refreshes the producer index and returns the number of queued elements.

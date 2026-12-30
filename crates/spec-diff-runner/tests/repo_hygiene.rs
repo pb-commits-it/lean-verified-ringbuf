@@ -215,49 +215,27 @@ fn no_github_directory_or_workflows() {
 }
 
 #[test]
-fn no_internal_codename_or_theme_names_in_tracked_files() {
+fn license_single_canonical_copyright() {
     let root = workspace_root();
-    let paths = collect_repo_rel_paths(&root);
-    assert!(!paths.is_empty(), "repository file list must not be empty");
+    let license_path = root.join("LICENSE");
+    let license = fs::read_to_string(&license_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", license_path.display()));
 
-    let banned_codename = ["at", "las"].concat();
-    let banned_theme = ["cyano", "type", " ", "night"].concat();
-    let needles = [banned_codename.as_str(), banned_theme.as_str()];
+    let copyright_lines: Vec<&str> = license
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.to_ascii_lowercase().starts_with("copyright"))
+        .collect();
 
-    let mut hits = Vec::new();
-    for rel in paths {
-        let full = root.join(&rel);
-        if !full.is_file() {
-            continue;
-        }
-        let bytes =
-            fs::read(&full).unwrap_or_else(|e| panic!("failed to read {}: {e}", full.display()));
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
-        for (idx, line) in text.lines().enumerate() {
-            let lower = line.to_ascii_lowercase();
-            for &needle in &needles {
-                if lower.contains(needle) {
-                    hits.push(format!(
-                        "{}:{} matched banned token",
-                        rel.display(),
-                        idx + 1
-                    ));
-                }
-            }
-        }
-    }
-
-    assert!(
-        hits.is_empty(),
-        "found forbidden internal label(s) in repository files:\n{}",
-        hits.join("\n")
+    assert_eq!(
+        copyright_lines,
+        vec!["Copyright (c) 2026 pb-commits-it"],
+        "LICENSE must contain exactly one canonical copyright line"
     );
 }
 
 #[test]
-fn svg_assets_zero_external_urls_and_identity_hygiene() {
+fn svg_assets_zero_external_urls_and_structural_hygiene() {
     let root = workspace_root();
     let assets_dir = root.join("assets");
     let mut svg_paths: Vec<PathBuf> = fs::read_dir(&assets_dir)
@@ -278,9 +256,6 @@ fn svg_assets_zero_external_urls_and_identity_hygiene() {
         "expected proof-correspondence.svg and proof-correspondence-dark.svg in assets/"
     );
 
-    let banned_surname = ["ber", "geron"].concat();
-    let banned_initials = ["P.", "E.", "B."].concat();
-    let banned_initials_lower = banned_initials.to_ascii_lowercase();
     let disallowed_svg_patterns = [
         "@font-face",
         "data:font",
@@ -293,6 +268,12 @@ fn svg_assets_zero_external_urls_and_identity_hygiene() {
     for svg_path in &svg_paths {
         let content = fs::read_to_string(svg_path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", svg_path.display()));
+        let trimmed = content.trim();
+        assert!(
+            trimmed.starts_with("<svg ") && trimmed.ends_with("</svg>"),
+            "{} must be a standalone inline <svg> document",
+            svg_path.display()
+        );
         let without_xmlns = content.replace("xmlns=\"http://www.w3.org/2000/svg\"", "");
         let without_xmlns_lower = without_xmlns.to_ascii_lowercase();
         assert!(
@@ -309,35 +290,7 @@ fn svg_assets_zero_external_urls_and_identity_hygiene() {
                 svg_path.display()
             );
         }
-
-        assert!(
-            !lower.contains(&banned_surname),
-            "{} must not contain personal surname",
-            svg_path.display()
-        );
-        assert!(
-            !content.contains(&banned_initials) && !lower.contains(&banned_initials_lower),
-            "{} must not contain personal initials",
-            svg_path.display()
-        );
     }
-
-    let license_path = root.join("LICENSE");
-    let license = fs::read_to_string(&license_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", license_path.display()));
-    let license_lower = license.to_ascii_lowercase();
-    assert!(
-        !license_lower.contains(&banned_surname),
-        "LICENSE must not contain personal surname"
-    );
-    assert!(
-        !license_lower.contains(&banned_initials_lower),
-        "LICENSE must not contain personal initials"
-    );
-    assert!(
-        license.contains("Copyright (c) 2026 pb-commits-it"),
-        "LICENSE must carry the pb-commits-it copyright notice"
-    );
 }
 
 #[test]

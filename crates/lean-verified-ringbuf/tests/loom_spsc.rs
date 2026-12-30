@@ -270,3 +270,69 @@ fn loom_gcra_concurrent_cas_exact_burst_bound() {
         assert_eq!(limiter.tat_ns(), 1_200);
     });
 }
+
+#[test]
+fn loom_two_segment_slice_wraparound_exact_split() {
+    loom::model(|| {
+        // CAP = 4, seeded at u64::MAX - 1 so initial start = 2; pushing 3 elements splits
+        // into seg1 = 2 (slots 2, 3) and seg2 = 1 (slot 0) directly across u64::MAX -> 0.
+        let (mut tx, mut rx) = new_spsc_with_initial_index::<u64, 4>(u64::MAX - 1);
+
+        let producer = thread::spawn(move || {
+            let first = [10u64, 20, 30];
+            let mut sent = 0;
+            while sent < first.len() {
+                let n = tx.push_slice(&first[sent..]);
+                sent += n;
+                if n == 0 {
+                    thread::yield_now();
+                }
+            }
+            let second = [40u64, 50];
+            sent = 0;
+            while sent < second.len() {
+                let n = tx.push_slice(&second[sent..]);
+                sent += n;
+                if n == 0 {
+                    thread::yield_now();
+                }
+            }
+        });
+
+        let mut received = Vec::with_capacity(5);
+        let mut buf = [0u64; 3];
+        while received.len() < 5 {
+            let n = rx.pop_slice(&mut buf);
+            received.extend_from_slice(&buf[..n]);
+            if n == 0 {
+                thread::yield_now();
+            }
+        }
+
+        producer.join().unwrap();
+        assert_eq!(received, vec![10, 20, 30, 40, 50]);
+    });
+}
+
+#[test]
+fn loom_release_concurrent_push_full_ring_no_race() {
+    loom::model(|| {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (mut tx, mut rx) = new_spsc_with_initial_index::<DropItem, 2>(u64::MAX - 1);
+        assert!(tx.try_push(DropItem::new(0, &drops)).is_ok());
+        assert!(tx.try_push(DropItem::new(1, &drops)).is_ok());
+
+        let p_drops = Arc::clone(&drops);
+        let producer = thread::spawn(move || {
+            let _ = tx.try_push(DropItem::new(2, &p_drops));
+            drop(tx);
+        });
+
+        // Exercises DiscardGuard ordering: slot drop must complete strictly before Release on head.
+        assert_eq!(rx.loom_release_discard(1), 1);
+        drop(rx);
+
+        producer.join().unwrap();
+        assert_eq!(drops.load(Ordering::Acquire), 3);
+    });
+}

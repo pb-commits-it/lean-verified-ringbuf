@@ -91,4 +91,42 @@ theorem pin_gcra_window_rate_bound :
       accepted ≥ 1 → (accepted - 1) * t.toNat ≤ (events.getLast! - events.head!).toNat + tau.toNat :=
   @gcra_window_rate_bound
 
+theorem pin_spsc_two_segment_bounds :
+    ∀ {k : Nat} (_hk : 1 ≤ k ∧ k ≤ 31) (idx : UInt64) (n : Nat) (_hn : n ≤ 2 ^ k),
+      let (start, seg1, seg2) := twoSegSplit k idx n
+      start < 2 ^ k ∧
+      start + seg1 ≤ 2 ^ k ∧
+      seg2 ≤ start ∧
+      seg1 + seg2 = n :=
+  @spsc_two_segment_bounds
+
+theorem pin_spsc_two_segment_index_bijection :
+    ∀ {k : Nat} (_hk : 1 ≤ k ∧ k ≤ 31) (idx : UInt64) (n : Nat) (_hn : n ≤ 2 ^ k),
+      let (start, seg1, seg2) := twoSegSplit k idx n
+      (∀ j < seg1, ((idx + j.toUInt64) &&& mask64 k).toNat = start + j) ∧
+      (∀ j < seg2, ((idx + (seg1 + j).toUInt64) &&& mask64 k).toNat = j) :=
+  @spsc_two_segment_index_bijection
+
+theorem pin_spsc_two_segment_disjoint_from_live :
+    ∀ {k : Nat} {α : Type} (s : SpscState k α) (w r : Nat)
+      (_hw : (s.tail - s.head).toNat + w ≤ 2 ^ k)
+      (_hr : r ≤ (s.tail - s.head).toNat),
+      let (wStart, w1, w2) := twoSegSplit k s.tail w
+      let (rStart, r1, r2) := twoSegSplit k s.head r
+      (∀ j1 < w1, ∀ j2 < w2, wStart + j1 ≠ j2) ∧
+      (∀ i1 < r1, ∀ i2 < r2, rStart + i1 ≠ i2) ∧
+      (∀ j < w1, ∀ i < r1, wStart + j ≠ rStart + i) ∧
+      (∀ j < w1, ∀ i < r2, wStart + j ≠ i) ∧
+      (∀ j < w2, ∀ i < r1, j ≠ rStart + i) ∧
+      (∀ j < w2, ∀ i < r2, j ≠ i) :=
+  @spsc_two_segment_disjoint_from_live
+
+theorem pin_spsc_two_segment_push_pop_equiv :
+    ∀ {k : Nat} {α : Type} (_hk : 1 ≤ k ∧ k ≤ 31)
+      (r : SpscRing k α) (_hle : (r.tail - r.head).toNat ≤ 2 ^ k)
+      (vals : List α) (count : Nat),
+      stepPushTwoSeg r vals = stepSpsc r (.pushSlice vals) ∧
+      stepPopTwoSeg r count = stepSpsc r (.popSlice count) :=
+  @spsc_two_segment_push_pop_equiv
+
 end VerifiedRingbuf.SpecPin

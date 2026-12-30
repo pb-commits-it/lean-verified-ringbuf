@@ -26,6 +26,10 @@ private def defaultTargets : List Name :=
   , ``VerifiedRingbuf.Spsc.spsc_producer_slot_disjoint_u32
   , ``VerifiedRingbuf.Spsc.spsc_fifo_refinement_from
   , ``VerifiedRingbuf.Spsc.spsc_fifo_refinement
+  , ``VerifiedRingbuf.Spsc.spsc_two_segment_bounds
+  , ``VerifiedRingbuf.Spsc.spsc_two_segment_index_bijection
+  , ``VerifiedRingbuf.Spsc.spsc_two_segment_disjoint_from_live
+  , ``VerifiedRingbuf.Spsc.spsc_two_segment_push_pop_equiv
   , ``VerifiedRingbuf.Gcra.gcra_tat_monotone
   , ``VerifiedRingbuf.Gcra.gcra_overflow_safe
   , ``VerifiedRingbuf.Gcra.gcra_retry_after_zero_iff_allowed
@@ -38,6 +42,10 @@ private def defaultTargets : List Name :=
   , ``VerifiedRingbuf.SpecPin.pin_spsc_producer_slot_disjoint_u32
   , ``VerifiedRingbuf.SpecPin.pin_spsc_fifo_refinement_from
   , ``VerifiedRingbuf.SpecPin.pin_spsc_fifo_refinement
+  , ``VerifiedRingbuf.SpecPin.pin_spsc_two_segment_bounds
+  , ``VerifiedRingbuf.SpecPin.pin_spsc_two_segment_index_bijection
+  , ``VerifiedRingbuf.SpecPin.pin_spsc_two_segment_disjoint_from_live
+  , ``VerifiedRingbuf.SpecPin.pin_spsc_two_segment_push_pop_equiv
   , ``VerifiedRingbuf.SpecPin.pin_gcra_tat_monotone
   , ``VerifiedRingbuf.SpecPin.pin_gcra_overflow_safe
   , ``VerifiedRingbuf.SpecPin.pin_gcra_retry_after_zero_iff_allowed
