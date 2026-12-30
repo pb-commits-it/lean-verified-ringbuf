@@ -1,0 +1,25 @@
+[package]
+name = "lean-verified-ringbuf"
+description = "Formally verified no_std lock-free SPSC ring buffer and GCRA rate limiter backed by Lean 4 proofs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+alloc = []
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7.2"
+
+[dev-dependencies]
+criterion = { version = "0.5.1", default-features = false }
+
+[[bench]]
+name = "ring_gcra_bench"
+harness = false
+
+[lints]
+workspace = true

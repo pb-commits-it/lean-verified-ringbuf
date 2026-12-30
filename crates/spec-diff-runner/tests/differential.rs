@@ -1,0 +1,296 @@
+use std::num::NonZeroU64;
+use std::sync::{Mutex, OnceLock};
+
+use lean_verified_ringbuf::{gcra_decide_pure, AtomicGcra, GcraConfig, RingStorage};
+use proptest::prelude::*;
+use spec_diff_runner::{
+    GcraTraceReq, GcraTraceResp, OracleClient, SpscTraceReq, SpscTraceResp, WireGcraStep,
+    WireSpscOp,
+};
+
+fn oracle() -> &'static Mutex<OracleClient> {
+    static INSTANCE: OnceLock<Mutex<OracleClient>> = OnceLock::new();
+    INSTANCE.get_or_init(|| Mutex::new(OracleClient::spawn()))
+}
+
+#[derive(Clone, Debug)]
+enum ModelOp {
+    Push(u64),
+    Pop,
+    PushSlice(Vec<u64>),
+    PopSlice(usize),
+}
+
+fn edge_u64(cap_hint: u64) -> impl Strategy<Value = u64> {
+    prop_oneof![
+        3 => Just(0u64),
+        2 => Just(1u64),
+        3 => Just(cap_hint.saturating_sub(1)),
+        3 => Just(cap_hint),
+        3 => Just(cap_hint.saturating_add(1)),
+        5 => (u64::MAX - 8)..=u64::MAX,
+        4 => any::<u64>(),
+    ]
+}
+
+fn spsc_op_strategy() -> impl Strategy<Value = ModelOp> {
+    prop_oneof![
+        4 => any::<u64>().prop_map(ModelOp::Push),
+        4 => Just(ModelOp::Pop),
+        2 => prop::collection::vec(any::<u64>(), 0..=10).prop_map(ModelOp::PushSlice),
+        2 => (0usize..=10).prop_map(ModelOp::PopSlice),
+    ]
+}
+
+fn verify_spsc_const<const CAP: usize>(k: usize, init_idx: u64, ops: &[ModelOp]) {
+    let wire_ops: Vec<WireSpscOp> = ops
+        .iter()
+        .map(|op| match op {
+            ModelOp::Push(v) => WireSpscOp::Push { v: v.to_string() },
+            ModelOp::Pop => WireSpscOp::Pop,
+            ModelOp::PushSlice(vs) => WireSpscOp::PushSlice {
+                vs: vs.iter().map(ToString::to_string).collect(),
+            },
+            ModelOp::PopSlice(n) => WireSpscOp::PopSlice { n: *n },
+        })
+        .collect();
+
+    let req = SpscTraceReq {
+        kind: "spsc",
+        k,
+        init_idx: init_idx.to_string(),
+        ops: wire_ops,
+    };
+    let resp: SpscTraceResp = oracle().lock().expect("oracle lock").call(&req);
+    assert!(resp.ok, "oracle error: {:?}", resp.error);
+    assert_eq!(resp.results.len(), ops.len());
+
+    let mut storage = RingStorage::<u64, CAP>::new_with_initial_index(init_idx);
+    let (mut tx, mut rx) = storage.split();
+
+    for (step_idx, (op, expected)) in ops.iter().zip(resp.results.iter()).enumerate() {
+        match op {
+            ModelOp::Push(v) => {
+                let ok = tx.try_push(*v).is_ok();
+                let len = rx.readable_len();
+                assert_eq!(
+                    expected["ok"].as_bool(),
+                    Some(ok),
+                    "push ok mismatch at step {step_idx} (CAP={CAP}, seed={init_idx})"
+                );
+                assert_eq!(
+                    expected["len"].as_u64(),
+                    Some(len as u64),
+                    "push len mismatch at step {step_idx}"
+                );
+                assert_eq!(tx.available_slots(), CAP - len);
+            }
+            ModelOp::Pop => {
+                let popped = rx.try_pop();
+                let len = rx.readable_len();
+                let exp_v = expected["v"].as_str().map(|s| s.parse::<u64>().unwrap());
+                assert_eq!(
+                    exp_v, popped,
+                    "pop value mismatch at step {step_idx} (CAP={CAP}, seed={init_idx})"
+                );
+                assert_eq!(expected["len"].as_u64(), Some(len as u64));
+                assert_eq!(tx.available_slots(), CAP - len);
+            }
+            ModelOp::PushSlice(vs) => {
+                let n = tx.push_slice(vs);
+                let len = rx.readable_len();
+                assert_eq!(expected["n"].as_u64(), Some(n as u64));
+                assert_eq!(expected["len"].as_u64(), Some(len as u64));
+            }
+            ModelOp::PopSlice(count) => {
+                let mut dst = vec![0u64; *count];
+                let n = rx.pop_slice(&mut dst);
+                let got: Vec<u64> = dst[..n].to_vec();
+                let exp: Vec<u64> = expected["vs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|j| j.as_str().unwrap().parse::<u64>().unwrap())
+                    .collect();
+                let len = rx.readable_len();
+                assert_eq!(exp, got, "pop_slice mismatch at step {step_idx}");
+                assert_eq!(expected["len"].as_u64(), Some(len as u64));
+            }
+        }
+    }
+}
+
+fn verify_gcra_trace(t: u64, tau: u64, init_tat: u64, steps: &[(u64, u64)]) {
+    let req = GcraTraceReq {
+        kind: "gcra",
+        t: t.to_string(),
+        tau: tau.to_string(),
+        init_tat: init_tat.to_string(),
+        steps: steps
+            .iter()
+            .map(|(now, cost)| WireGcraStep {
+                now: now.to_string(),
+                cost: cost.to_string(),
+            })
+            .collect(),
+    };
+    let resp: GcraTraceResp = oracle().lock().expect("oracle lock").call(&req);
+    assert!(resp.ok, "oracle error: {:?}", resp.error);
+    assert_eq!(resp.results.len(), steps.len());
+
+    let cfg = GcraConfig {
+        emission_interval_ns: NonZeroU64::new(t).unwrap(),
+        delay_variation_tolerance_ns: tau,
+    };
+    let atomic = AtomicGcra::with_initial_tat(cfg, init_tat);
+    let mut pure_tat = init_tat;
+
+    for (idx, (&(now, cost), exp)) in steps.iter().zip(resp.results.iter()).enumerate() {
+        let nz_cost = NonZeroU64::new(cost).unwrap();
+        let prev_tat = pure_tat;
+        let d_pure = gcra_decide_pure(cfg, prev_tat, now, nz_cost);
+        pure_tat = d_pure.tat_ns;
+        let d_atomic = atomic.check_and_update(now, nz_cost);
+
+        assert_eq!(d_pure, d_atomic, "pure vs atomic mismatch at step {idx}");
+        assert_eq!(
+            d_pure.allowed, exp.allowed,
+            "allowed mismatch at step {idx}"
+        );
+        assert_eq!(
+            d_pure.tat_ns.to_string(),
+            exp.tat,
+            "tat mismatch at step {idx}"
+        );
+        assert_eq!(
+            d_pure.retry_after_ns.to_string(),
+            exp.retry,
+            "retry mismatch at step {idx}"
+        );
+        if !d_pure.allowed && d_pure.retry_after_ns != u64::MAX {
+            let retry_now = now
+                .checked_add(d_pure.retry_after_ns)
+                .expect("finite retry_after_ns must not overflow now");
+            let d_retry = gcra_decide_pure(cfg, prev_tat, retry_now, nz_cost);
+            assert!(
+                d_retry.allowed,
+                "finite retry_after_ns={} did not admit at now={retry_now}",
+                d_pure.retry_after_ns
+            );
+        }
+    }
+}
+
+#[test]
+fn diff_spsc_5000_traces_zero_divergence() {
+    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+        cases: 5_000,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    });
+    let strat = prop_oneof![Just(1usize), Just(2), Just(3), Just(4), Just(6)].prop_flat_map(|k| {
+        let cap = 1u64 << k;
+        (
+            Just(k),
+            edge_u64(cap),
+            prop::collection::vec(spsc_op_strategy(), 1..=32),
+        )
+    });
+    runner
+        .run(&strat, |(k, init_idx, ops)| {
+            match k {
+                1 => verify_spsc_const::<2>(1, init_idx, &ops),
+                2 => verify_spsc_const::<4>(2, init_idx, &ops),
+                3 => verify_spsc_const::<8>(3, init_idx, &ops),
+                4 => verify_spsc_const::<16>(4, init_idx, &ops),
+                6 => verify_spsc_const::<64>(6, init_idx, &ops),
+                _ => unreachable!(),
+            }
+            Ok(())
+        })
+        .expect("5,000 differential SPSC traces must match Lean oracle with 0 divergence");
+}
+
+#[test]
+fn diff_gcra_5000_traces_zero_divergence() {
+    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+        cases: 5_000,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    });
+    let nz_u64 = prop_oneof![
+        3 => Just(1u64),
+        3 => 1u64..=512,
+        2 => (u64::MAX - 16)..=u64::MAX,
+        2 => 1u64..=u64::MAX,
+    ];
+    let any_edge = prop_oneof![
+        3 => 0u64..=2048,
+        3 => (u64::MAX - 32)..=u64::MAX,
+        2 => any::<u64>(),
+    ];
+    let step_strat = (any_edge.clone(), nz_u64.clone());
+    let strat = (
+        nz_u64,
+        any_edge.clone(),
+        any_edge,
+        prop::collection::vec(step_strat, 1..=24),
+    );
+    runner
+        .run(&strat, |(t, tau, init_tat, steps)| {
+            verify_gcra_trace(t, tau, init_tat, &steps);
+            Ok(())
+        })
+        .expect("5,000 differential GCRA traces must match Lean oracle with 0 divergence");
+}
+
+#[test]
+fn diff_oracle_input_bounds_and_boundary_regression() {
+    let mut client = oracle().lock().expect("oracle lock");
+    let deeply_nested = "[".repeat(200_000);
+    let oversized_line = format!(r#"{{"kind":"spsc","pad":"{}"}}"#, "a".repeat(320_000));
+    for bad in [
+        "not json",
+        r#"{"kind":"unknown"}"#,
+        r#"{"kind":"spsc","k":0,"init_idx":"0","ops":[]}"#,
+        r#"{"kind":"spsc","k":13,"init_idx":"0","ops":[]}"#,
+        r#"{"kind":"gcra","t":"18446744073709551616","tau":"0","init_tat":"0","steps":[]}"#,
+        deeply_nested.as_str(),
+        oversized_line.as_str(),
+    ] {
+        let resp: serde_json::Value = serde_json::from_str(&client.send_raw(bad)).unwrap();
+        assert_eq!(
+            resp["ok"].as_bool(),
+            Some(false),
+            "expected error for malformed or oversized input"
+        );
+    }
+    drop(client);
+
+    // Explicit wrap-around, cost > burst (retry == u64::MAX), and u64::MAX horizon checks.
+    verify_spsc_const::<4>(
+        2,
+        u64::MAX - 1,
+        &[
+            ModelOp::Push(1),
+            ModelOp::PushSlice(vec![2, 3, 4, 5]),
+            ModelOp::Pop,
+            ModelOp::PopSlice(4),
+        ],
+    );
+    verify_gcra_trace(100, 300, 0, &[(1_000, 4), (1_100, 4), (99_999, 4)]);
+    verify_gcra_trace(
+        1,
+        10,
+        0,
+        &[
+            (u64::MAX - 5, u64::MAX),
+            (u64::MAX - 5, 1),
+            (u64::MAX - 5, 1),
+            (u64::MAX - 5, 1),
+            (u64::MAX - 5, 1),
+            (u64::MAX - 5, 1),
+            (u64::MAX - 5, 1),
+        ],
+    );
+}

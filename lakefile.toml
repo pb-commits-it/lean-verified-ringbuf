@@ -1,0 +1,14 @@
+name = "verified-ringbuf"
+defaultTargets = ["VerifiedRingbuf", "verify-axioms", "spec-oracle"]
+
+[[lean_lib]]
+name = "VerifiedRingbuf"
+
+[[lean_exe]]
+name = "verify-axioms"
+root = "VerifiedRingbuf.VerifyAxioms"
+supportInterpreter = true
+
+[[lean_exe]]
+name = "spec-oracle"
+root = "VerifiedRingbuf.OracleMain"

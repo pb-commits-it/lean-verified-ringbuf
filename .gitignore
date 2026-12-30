@@ -1,0 +1,8 @@
+/target/
+/.lake/
+/.toolchain/
+*.olean
+*.ilean
+*.trace
+*.hash
+.DS_Store

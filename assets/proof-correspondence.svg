@@ -1,0 +1,162 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 700" width="1200" height="700" role="img" aria-labelledby="title desc">
+  <title id="title">lean-verified-ringbuf — Lean 4 to no_std Rust Proof Correspondence and Latency Measurements (Light)</title>
+  <desc id="desc">Architecture diagram mapping 53 source Lean 4.16.0 theorems across verification bridges to no_std Rust SPSC and GCRA implementations, paired with measured AMD Ryzen 7 9700X Criterion median latency bars from 0 to 12 ns/op.</desc>
+  <defs>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#DDD9CE" stroke-width="0.6"/>
+    </pattern>
+    <marker id="arrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1F3FA8"/>
+    </marker>
+    <marker id="arrowRed" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#D8432A"/>
+    </marker>
+  </defs>
+
+  <!-- Ground and drafting border -->
+  <rect width="1200" height="700" fill="#EDEBE6"/>
+  <rect x="20" y="20" width="1160" height="660" fill="url(#grid)" stroke="#1B1B22" stroke-width="1.2"/>
+  <rect x="26" y="26" width="1148" height="648" fill="none" stroke="#C8C4BA" stroke-width="0.7"/>
+
+  <!-- Two-line header band -->
+  <text x="46" y="58" font-family="'Instrument Serif', Georgia, serif" font-size="27" fill="#1B1B22">lean-verified-ringbuf</text>
+  <text x="1154" y="56" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11.5" font-weight="600" fill="#1F3FA8">53 SOURCE THEOREMS · 12 SPEC PINS · 0 SORRYAX · 0 UNSAFE IN GCRA</text>
+  <text x="46" y="79" font-family="'Inter Tight', system-ui, -apple-system, sans-serif" font-size="13" fill="#52525E">1:1 Lean 4 (v4.16.0) UInt64 / UInt32 Kernel Proofs to #![no_std] Rust Lock-Free SPSC Ring Buffer &amp; GCRA Rate Limiter</text>
+  <line x1="44" y1="92" x2="1156" y2="92" stroke="#1B1B22" stroke-width="1"/>
+
+  <!-- TOP HALF: ARCHITECTURE & PROOF BRIDGE -->
+  <text x="46" y="114" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11" letter-spacing="1.1" fill="#52525E">01 · FORMAL SPECIFICATION TO IMPLEMENTATION BRIDGE</text>
+
+  <!-- Left panel: Lean 4 Kernel (x=46..394, w=348) -->
+  <rect x="46" y="126" width="348" height="226" rx="2" fill="#F5F3EE" stroke="#1F3FA8" stroke-width="1.3"/>
+  <rect x="46" y="126" width="348" height="28" fill="#1F3FA8"/>
+  <text x="58" y="144" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11" font-weight="600" fill="#EDEBE6">LEAN 4.16.0 KERNEL · VerifiedRingbuf/</text>
+
+  <text x="58" y="173" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10.8" font-weight="600" fill="#1B1B22">Spsc.lean + BitVecLemmas.lean (27 thms)</text>
+  <text x="64" y="190" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10" fill="#52525E">• spsc_producer_slot_disjoint (2^64 wrap)</text>
+  <text x="64" y="206" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10" fill="#52525E">• spsc_producer_batch_disjoint (slices)</text>
+  <text x="64" y="222" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10" fill="#52525E">• spsc_producer_slot_disjoint_u32 (32-bit)</text>
+  <text x="64" y="238" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10" fill="#52525E">• spsc_fifo_refinement[_from] (FIFO model)</text>
+
+  <line x1="58" y1="252" x2="382" y2="252" stroke="#D5D1C7" stroke-width="0.9"/>
+  <text x="58" y="270" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10.8" font-weight="600" fill="#1B1B22">Gcra.lean + SpecPin.lean (26 thms)</text>
+  <text x="64" y="287" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10" fill="#52525E">• gcra_tat_monotone &amp; gcra_overflow_safe</text>
+  <text x="64" y="303" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10" fill="#52525E">• gcra_window_rate_bound[_unordered]</text>
+  <text x="64" y="319" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10" fill="#52525E">• gcra_retry_after_{zero_iff,admits}</text>
+  <text x="64" y="335" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10" fill="#1F3FA8">• 12 frozen SpecPin theorem statement pins</text>
+
+  <!-- Center trust & verification boundary (x=422..778, w=356) -->
+  <rect x="422" y="126" width="356" height="226" rx="2" fill="#EDEBE6" stroke="#D8432A" stroke-width="1.2" stroke-dasharray="5 4"/>
+  <text x="600" y="147" text-anchor="middle" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10.8" font-weight="600" fill="#D8432A">VERIFICATION &amp; SOUNDNESS BOUNDARY</text>
+
+  <rect x="436" y="160" width="328" height="52" rx="2" fill="#F5F3EE" stroke="#1F3FA8" stroke-width="1"/>
+  <text x="448" y="179" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10.8" font-weight="600" fill="#1F3FA8">1. lake exe verify-axioms (24 targets)</text>
+  <text x="448" y="198" font-family="'Inter Tight', system-ui, sans-serif" font-size="11" fill="#1B1B22">CollectAxioms, unsafe DFS, SpecPin &amp; skipKernelTC guard</text>
+
+  <rect x="436" y="223" width="328" height="52" rx="2" fill="#F5F3EE" stroke="#1F3FA8" stroke-width="1"/>
+  <text x="448" y="242" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10.8" font-weight="600" fill="#1F3FA8">2. spec-oracle JSONL &lt;-&gt; proptest</text>
+  <text x="448" y="261" font-family="'Inter Tight', system-ui, sans-serif" font-size="11" fill="#1B1B22">10,000 traces (5k SPSC + 5k GCRA) · 0 diff · 0.65 s</text>
+
+  <rect x="436" y="286" width="328" height="52" rx="2" fill="#F5F3EE" stroke="#D8432A" stroke-width="1"/>
+  <text x="448" y="305" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10.8" font-weight="600" fill="#D8432A">3. Loom (8 models) + Miri (SB &amp; TB)</text>
+  <text x="448" y="324" font-family="'Inter Tight', system-ui, sans-serif" font-size="11" fill="#1B1B22">Causal UnsafeCell, AcqRel drop barrier, unwind &amp; ZST</text>
+
+  <!-- Arrows -->
+  <line x1="394" y1="186" x2="432" y2="186" stroke="#1F3FA8" stroke-width="1.4" marker-end="url(#arrowBlue)"/>
+  <line x1="394" y1="249" x2="432" y2="249" stroke="#1F3FA8" stroke-width="1.4" marker-end="url(#arrowBlue)"/>
+  <line x1="764" y1="249" x2="802" y2="249" stroke="#1F3FA8" stroke-width="1.4" marker-end="url(#arrowBlue)"/>
+  <line x1="764" y1="312" x2="802" y2="312" stroke="#D8432A" stroke-width="1.4" marker-end="url(#arrowRed)"/>
+
+  <!-- Right panel: Rust #![no_std] (x=806..1154, w=348) -->
+  <rect x="806" y="126" width="348" height="226" rx="2" fill="#F5F3EE" stroke="#1B1B22" stroke-width="1.3"/>
+  <rect x="806" y="126" width="348" height="28" fill="#1B1B22"/>
+  <text x="818" y="144" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11" font-weight="600" fill="#EDEBE6">RUST #![no_std] · MSRV 1.85 · 0 DEPS</text>
+
+  <text x="818" y="173" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10.8" font-weight="600" fill="#1B1B22">spsc.rs · Lock-Free RingStorage&lt;T, CAP&gt;</text>
+  <text x="824" y="190" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10" fill="#52525E">• CachePadded align(128) head/tail cache</text>
+  <text x="824" y="206" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10" fill="#52525E">• AtomicU64 (64-bit) / AtomicU32 (ISR)</text>
+  <text x="824" y="222" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10" fill="#52525E">• split(), split_static(), new_spsc()</text>
+  <text x="824" y="238" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10" fill="#52525E">• active_halves AcqRel unwind-safe drop</text>
+
+  <line x1="818" y1="252" x2="1142" y2="252" stroke="#D5D1C7" stroke-width="0.9"/>
+  <text x="818" y="270" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10.8" font-weight="600" fill="#1B1B22">gcra.rs · #[forbid(unsafe_code)]</text>
+  <text x="824" y="287" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10" fill="#52525E">• const fn gcra_decide_pure (bit-exact)</text>
+  <text x="824" y="303" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10" fill="#52525E">• AtomicGcra lock-free CAS (AcqRel)</text>
+  <text x="824" y="319" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10" fill="#52525E">• Fail-closed u64::MAX &amp; no-livelock retry</text>
+  <text x="824" y="335" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10" fill="#1F3FA8">• 4 compile-fail !Sync / !Send guards</text>
+
+  <!-- Divider -->
+  <line x1="44" y1="372" x2="1156" y2="372" stroke="#C8C4BA" stroke-width="1"/>
+
+  <!-- BOTTOM HALF: HERO BENCHMARK CHART -->
+  <text x="46" y="396" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11" letter-spacing="1.0" fill="#52525E">02 · MEASURED LATENCY &amp; THROUGHPUT (AMD RYZEN 7 9700X · 8C/16T · CPU-ONLY · CRITERION n=100)</text>
+
+  <!-- Right-aligned tabular readout column header -->
+  <text x="958" y="414" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10" fill="#52525E">MEDIAN</text>
+  <text x="1062" y="414" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10" fill="#52525E">95% CI</text>
+  <text x="1154" y="414" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10" fill="#52525E">THROUGHPUT</text>
+
+  <!-- Chart axis scale: x=336 (0 ns) to x=816 (12.0 ns) -> 40 px per ns -->
+  <line x1="336" y1="422" x2="336" y2="594" stroke="#1B1B22" stroke-width="1.1"/>
+  <line x1="336" y1="594" x2="836" y2="594" stroke="#1B1B22" stroke-width="1.1"/>
+
+  <!-- Gridlines 0, 2, 4, 6, 8, 10, 12 ns -->
+  <g font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10" fill="#52525E" text-anchor="middle">
+    <text x="336" y="610">0 ns</text>
+    <line x1="416" y1="422" x2="416" y2="594" stroke="#D5D1C7" stroke-width="0.8"/><text x="416" y="610">2</text>
+    <line x1="496" y1="422" x2="496" y2="594" stroke="#D5D1C7" stroke-width="0.8"/><text x="496" y="610">4</text>
+    <line x1="576" y1="422" x2="576" y2="594" stroke="#D5D1C7" stroke-width="0.8"/><text x="576" y="610">6</text>
+    <line x1="656" y1="422" x2="656" y2="594" stroke="#D5D1C7" stroke-width="0.8"/><text x="656" y="610">8</text>
+    <line x1="736" y1="422" x2="736" y2="594" stroke="#D5D1C7" stroke-width="0.8"/><text x="736" y="610">10</text>
+    <line x1="816" y1="418" x2="816" y2="594" stroke="#D8432A" stroke-width="1.4" stroke-dasharray="4 3"/>
+    <text x="816" y="610" fill="#D8432A" font-weight="600">12 ns budget</text>
+  </g>
+
+  <!-- Row 1: 0.366 ns -> 15 px -->
+  <text x="324" y="444" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11" fill="#1B1B22">spsc push+pop_slice(64) · 1 core</text>
+  <rect x="336" y="430" width="15" height="19" fill="#1F3FA8"/>
+  <text x="958" y="444" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11" fill="#1B1B22">0.37 ns/el</text>
+  <text x="1062" y="444" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10.5" fill="#52525E">[0.36, 0.37]</text>
+  <text x="1154" y="444" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11" fill="#1B1B22">2,732 Mops/s</text>
+
+  <!-- Row 2: 2.382 ns -> 95 px -->
+  <text x="324" y="477" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11" font-weight="600" fill="#1B1B22">spsc try_push + try_pop · 1 core</text>
+  <rect x="336" y="463" width="95" height="19" fill="#1F3FA8"/>
+  <line x1="429" y1="472" x2="433" y2="472" stroke="#D8432A" stroke-width="2.2"/>
+  <text x="958" y="477" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11" font-weight="600" fill="#1F3FA8">2.38 ns/op</text>
+  <text x="1062" y="477" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10.5" fill="#52525E">[2.34, 2.43]</text>
+  <text x="1154" y="477" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11" font-weight="600" fill="#1F3FA8">419.9 Mops/s</text>
+
+  <!-- Row 3: 2.491 ns -> 100 px -->
+  <text x="324" y="510" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11" fill="#1B1B22">gcra_decide_pure · const fn</text>
+  <rect x="336" y="496" width="100" height="19" fill="#3B5EC4"/>
+  <line x1="429" y1="505" x2="441" y2="505" stroke="#D8432A" stroke-width="2.2"/>
+  <text x="958" y="510" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11" fill="#1B1B22">2.49 ns/op</text>
+  <text x="1062" y="510" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10.5" fill="#52525E">[2.33, 2.63]</text>
+  <text x="1154" y="510" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11" fill="#1B1B22">401.5 Mops/s</text>
+
+  <!-- Row 4: 2.515 ns -> 101 px -->
+  <text x="324" y="543" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11" fill="#1B1B22">spsc 2-thread cross-core stream</text>
+  <rect x="336" y="529" width="101" height="19" fill="#1F3FA8"/>
+  <line x1="433" y1="538" x2="438" y2="538" stroke="#D8432A" stroke-width="2.2"/>
+  <text x="958" y="543" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11" fill="#1B1B22">2.52 ns/op</text>
+  <text x="1062" y="543" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10.5" fill="#52525E">[2.43, 2.56]</text>
+  <text x="1154" y="543" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11" fill="#1B1B22">397.5 Mops/s</text>
+
+  <!-- Row 5: 7.825 ns -> 313 px -->
+  <text x="324" y="576" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11" fill="#1B1B22">AtomicGcra CAS · forbid(unsafe)</text>
+  <rect x="336" y="562" width="313" height="19" fill="#3B5EC4"/>
+  <line x1="648" y1="571" x2="651" y2="571" stroke="#D8432A" stroke-width="2.2"/>
+  <text x="958" y="576" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11" fill="#1B1B22">7.83 ns/op</text>
+  <text x="1062" y="576" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10.5" fill="#52525E">[7.81, 7.86]</text>
+  <text x="1154" y="576" text-anchor="end" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="11" fill="#1B1B22">127.8 Mops/s</text>
+
+  <!-- Caption and drawing title block -->
+  <text x="46" y="644" font-family="'Inter Tight', system-ui, sans-serif" font-size="11.2" fill="#52525E">Method: cargo bench --bench ring_gcra_bench on AMD Ryzen 7 9700X (Linux x86_64), rustc 1.100.1 / MSRV 1.85.0; GPU: not measured.</text>
+  <text x="46" y="661" font-family="'Inter Tight', system-ui, sans-serif" font-size="11.2" fill="#52525E">Bars plot Criterion median latency from 0 ns/op; vermilion whiskers show 95% confidence interval; dashed line marks 12 ns/op budget.</text>
+
+  <rect x="920" y="626" width="236" height="40" fill="#F5F3EE" stroke="#1B1B22" stroke-width="1"/>
+  <line x1="920" y1="646" x2="1156" y2="646" stroke="#C8C4BA" stroke-width="0.8"/>
+  <text x="930" y="640" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10" fill="#1B1B22">LEAN-VERIFIED-RINGBUF · REV 1.1</text>
+  <text x="930" y="660" font-family="'IBM Plex Mono', ui-monospace, monospace" font-size="10" fill="#52525E">2026-12-23 · pb-commits-it</text>
+</svg>
