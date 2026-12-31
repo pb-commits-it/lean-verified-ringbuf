@@ -44,7 +44,9 @@ echo "[verify] Criterion benchmark smoke + latency budget"
 cargo +1.85.0 bench -p lean-verified-ringbuf --bench ring_gcra_bench --locked -- --quick
 python3 "${ROOT}/scripts/check_bench_budget.py" \
   --criterion-dir "${TARGET_DIR}/criterion" \
-  --max-ns "${BENCH_MAX_NS:-12.0}"
+  --max-ns "${BENCH_MAX_NS:-12.0}" \
+  --max-slice-ns "${BENCH_MAX_SLICE_NS:-4.0}" \
+  --max-cross-batch-ns "${BENCH_MAX_CROSS_BATCH_NS:-20.0}"
 
 if command -v gitleaks >/dev/null 2>&1; then
   echo "[verify] gitleaks dir"

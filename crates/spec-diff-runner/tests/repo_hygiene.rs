@@ -11,7 +11,15 @@ const SKIPPED_WALK_DIRS: &[&str] = &[".git", ".lake", ".toolchain", "target"];
 const REQUIRED_BENCHES: &[(&str, u64)] = &[
     ("spsc/try_push_pop_single_core", 1),
     ("spsc/push_pop_slice_64_single_core", 64),
+    ("spsc/push_pop_slice_wraparound_48_single_core", 48),
+    ("spsc/write_read_grant_64_single_core", 64),
+    ("spsc/peek_discard_64_single_core", 64),
     ("spsc_cross_core/stream_16384_u64_two_threads", 16_384),
+    (
+        "spsc_cross_core/batch_slice_64_16384_u64_two_threads",
+        16_384,
+    ),
+    ("spsc_u32/try_push_pop_single_core", 1),
     ("gcra/gcra_decide_pure", 1),
     ("gcra/atomic_gcra_check_and_update", 1),
 ];
@@ -154,12 +162,12 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn write_synthetic_estimates(target_dir: &Path, fast_path_ns: f64) {
+fn write_synthetic_estimates(target_dir: &Path, override_id: Option<&str>, override_ns: f64) {
     for &(bench_id, elems) in REQUIRED_BENCHES {
-        let per_elem_ns = if bench_id == "spsc/try_push_pop_single_core" {
-            fast_path_ns
+        let per_elem_ns = if override_id == Some(bench_id) {
+            override_ns
         } else {
-            2.0
+            1.5
         };
         let batch_ns = per_elem_ns * (elems as f64);
         let lo_ns = batch_ns * 0.95;
@@ -371,11 +379,18 @@ fn verify_script_and_bench_budget_honor_external_cargo_target_dir() {
 
     let script_path = root.join("scripts/check_bench_budget.py");
 
-    // Passing case: 2.0 ns/op <= 12.0 ns/op budget.
-    write_synthetic_estimates(&ext_target, 2.0);
+    // Passing case across all 10 benches and all 3 budget thresholds.
+    write_synthetic_estimates(&ext_target, None, 1.5);
     let pass_out = Command::new("python3")
         .arg(&script_path)
-        .args(["--max-ns", "12.0"])
+        .args([
+            "--max-ns",
+            "12.0",
+            "--max-slice-ns",
+            "4.0",
+            "--max-cross-batch-ns",
+            "20.0",
+        ])
         .current_dir(&cwd_dir)
         .env("CARGO_TARGET_DIR", &ext_target)
         .output()
@@ -385,31 +400,49 @@ fn verify_script_and_bench_budget_honor_external_cargo_target_dir() {
     assert_eq!(
         pass_out.status.code(),
         Some(0),
-        "expected exit 0 for 2.0 ns/op <= 12.0 ns/op; stdout={pass_stdout} stderr={pass_stderr}"
+        "expected exit 0 for passing budgets; stdout={pass_stdout} stderr={pass_stderr}"
     );
     assert!(
         pass_stdout.contains("PASS:"),
         "expected PASS: on stdout, got: {pass_stdout}"
     );
 
-    // Failing case: 15.0 ns/op > 12.0 ns/op budget.
-    write_synthetic_estimates(&ext_target, 15.0);
-    let fail_out = Command::new("python3")
-        .arg(&script_path)
-        .args(["--max-ns", "12.0"])
-        .current_dir(&cwd_dir)
-        .env("CARGO_TARGET_DIR", &ext_target)
-        .output()
-        .expect("run check_bench_budget.py for failing budget");
-    let fail_stdout = String::from_utf8_lossy(&fail_out.stdout);
-    let fail_stderr = String::from_utf8_lossy(&fail_out.stderr);
-    assert_eq!(
-        fail_out.status.code(),
-        Some(1),
-        "expected exit 1 for 15.0 ns/op > 12.0 ns/op; stdout={fail_stdout} stderr={fail_stderr}"
-    );
-    assert!(
-        fail_stderr.contains("FAIL:") && fail_stderr.contains("exceeds budget"),
-        "expected FAIL: ... exceeds budget on stderr, got: {fail_stderr}"
-    );
+    // Failing cases: scalar fast path, u32 fast path, slice/grant/peek budget, and cross-core batch budget.
+    for (bad_id, bad_ns) in [
+        ("spsc/try_push_pop_single_core", 15.0),
+        ("spsc_u32/try_push_pop_single_core", 15.0),
+        ("spsc/push_pop_slice_wraparound_48_single_core", 6.0),
+        ("spsc/write_read_grant_64_single_core", 6.0),
+        ("spsc/peek_discard_64_single_core", 6.0),
+        ("spsc_cross_core/batch_slice_64_16384_u64_two_threads", 25.0),
+    ] {
+        write_synthetic_estimates(&ext_target, Some(bad_id), bad_ns);
+        let fail_out = Command::new("python3")
+            .arg(&script_path)
+            .args([
+                "--max-ns",
+                "12.0",
+                "--max-slice-ns",
+                "4.0",
+                "--max-cross-batch-ns",
+                "20.0",
+            ])
+            .current_dir(&cwd_dir)
+            .env("CARGO_TARGET_DIR", &ext_target)
+            .output()
+            .expect("run check_bench_budget.py for failing budget");
+        let fail_stdout = String::from_utf8_lossy(&fail_out.stdout);
+        let fail_stderr = String::from_utf8_lossy(&fail_out.stderr);
+        assert_eq!(
+            fail_out.status.code(),
+            Some(1),
+            "expected exit 1 for {bad_id}={bad_ns}; stdout={fail_stdout} stderr={fail_stderr}"
+        );
+        assert!(
+            fail_stderr.contains("FAIL:")
+                && fail_stderr.contains(bad_id)
+                && fail_stderr.contains("exceeds budget"),
+            "expected FAIL: {bad_id} exceeds budget on stderr, got: {fail_stderr}"
+        );
+    }
 }

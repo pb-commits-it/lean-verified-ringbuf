@@ -63,15 +63,20 @@ All `32` exported theorems (`64` theorem/pin targets across `5` verified modules
 
 ## Measured Benchmarks (AMD Ryzen 7 9700X, CPU-Only)
 
-Recorded via `cargo bench -p lean-verified-ringbuf --bench ring_gcra_bench --locked` (`Criterion`, `n = 100` samples, Linux `x86_64`, `rustc 1.100.1`, MSRV `1.85.0`; GPU: not measured):
+Recorded via `cargo +1.85.0 bench -p lean-verified-ringbuf --bench ring_gcra_bench --offline --locked` (`Criterion`, `n = 100` samples, Linux `x86_64`, MSRV `1.85.0`; GPU: not measured):
 
 | Benchmark | Median Latency | 95% CI | Throughput |
 |---|---:|---:|---:|
-| `spsc/push_pop_slice_64_single_core` | `0.37 ns/elem` | `[0.36, 0.37] ns` | `2,732 Mops/s` |
-| `spsc/try_push_pop_single_core` | `2.38 ns/op` | `[2.34, 2.43] ns` | `419.9 Mops/s` |
-| `gcra/gcra_decide_pure` | `2.49 ns/op` | `[2.33, 2.63] ns` | `401.5 Mops/s` |
-| `spsc_cross_core/stream_16384_u64_two_threads` | `2.52 ns/op` | `[2.43, 2.56] ns` | `397.5 Mops/s` |
-| `gcra/atomic_gcra_check_and_update` | `7.83 ns/op` | `[7.81, 7.86] ns` | `127.8 Mops/s` |
+| `spsc/write_read_grant_64_single_core` | `0.089 ns/elem` | `[0.087, 0.091] ns` | `11,249 Mops/s` |
+| `spsc/push_pop_slice_64_single_core` | `0.151 ns/elem` | `[0.149, 0.153] ns` | `6,637 Mops/s` |
+| `spsc/peek_discard_64_single_core` | `0.231 ns/elem` | `[0.226, 0.235] ns` | `4,320 Mops/s` |
+| `spsc/push_pop_slice_wraparound_48_single_core` | `0.266 ns/elem` | `[0.252, 0.275] ns` | `3,761 Mops/s` |
+| `spsc_cross_core/batch_slice_64_16384_u64_two_threads` | `0.402 ns/elem` | `[0.398, 0.410] ns` | `2,489 Mops/s` |
+| `spsc/try_push_pop_single_core` | `1.45 ns/op` | `[1.43, 1.48] ns` | `690.6 Mops/s` |
+| `spsc_cross_core/stream_16384_u64_two_threads` | `2.87 ns/op` | `[2.77, 3.06] ns` | `349.0 Mops/s` |
+| `spsc_u32/try_push_pop_single_core` | `2.99 ns/op` | `[2.89, 3.15] ns` | `334.8 Mops/s` |
+| `gcra/gcra_decide_pure` | `3.11 ns/op` | `[3.08, 3.14] ns` | `321.6 Mops/s` |
+| `gcra/atomic_gcra_check_and_update` | `5.37 ns/op` | `[4.95, 5.47] ns` | `186.3 Mops/s` |
 
 ## Quickstart (`#![no_std]`)
 
