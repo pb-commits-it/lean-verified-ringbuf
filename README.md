@@ -14,7 +14,7 @@ Lock-free ring buffers and nanosecond rate limiters fail in the corners: `u64::M
 
 This crate closes those gaps across four independent verification layers:
 
-1. **Lean 4.16.0 kernel proofs (`VerifiedRingbuf/*.lean`):** `141` source-written theorems across 5 modules (`BitVecLemmas`: 11, `Spsc`: 48, `IndexEpoch`: 31, `Gcra`: 19, `SpecPin`: 32 frozen statement pins; `410` total kernel `thmInfo` constants including Lean-generated equation lemmas) verified by `lake exe verify-axioms` (`64` theorem/pin targets) using transitive `Lean.CollectAxioms`, a transitive kernel `isUnsafe` walk, frozen `SpecPin` statement pins, private-declaration checks, and a `debug.skipKernelTC` source guard.
+1. **Lean 4.16.0 kernel proofs (`VerifiedRingbuf/*.lean`):** `141` source-written theorems across 5 modules (`BitVecLemmas`: 11, `Spsc`: 48, `IndexEpoch`: 31, `Gcra`: 19, `SpecPin`: 32 frozen statement pins; `410` total kernel `thmInfo` constants including Lean-generated equation lemmas) verified by `lake exe verify-axioms` (`64` theorem/pin targets) using transitive `Lean.CollectAxioms`, a transitive kernel `isUnsafe` walk, frozen `SpecPin` statement pins, private-declaration checks, and a source guard rejecting `debug.skipKernelTC`, `implemented_by`, and `@[extern`.
 2. **Exhaustive concurrency model checking (`loom`):** 15 `loom::model` schedules verifying causal `UnsafeCell` non-aliasing, `Acquire`/`Release` visibility across `u64::MAX` and `u32::MAX` (`RingStorageU32`) wrap-around, two-segment slice batching, race-free `DiscardGuard` release/discard vs concurrent push on a full ring, `peek_with`/`peek_slice` + `discard` wrap-around, watermark bounds & element conservation, two-thread concurrent endpoint drops with `0` leaks, and `AtomicGcra` unit-cost and weighted-cost CAS + `remaining_cells` enforcement.
 3. **Undefined-behavior & provenance checking (`Miri`):** Both Stacked Borrows and Tree Borrows (`-Zmiri-tree-borrows`) on pinned `nightly-2026-12-22` over `u64::MAX - 3 ..= u64::MAX + 8` and `u32::MAX - 3 ..= u32::MAX + 8` (`RingStorageU32`) wrap-around, two-segment bulk copy across every start offset, zero-copy `WriteGrant`/`ReadGrant` with `Cell<u64>`, non-destructive `peek`/`peek_with`/`peek_slice`, `discard` unwind safety, `split_static`/`split_static_u32`, re-split after `mem::forget`, panicking `Drop`/`commit_with`/`release` unwind safety, zero-sized types, and concurrent threads.
 4. **Differential Lean ↔ Rust oracle testing (`spec-diff-runner`):** `20,000` `proptest` traces (`5,000` legacy SPSC + `5,000` extended SPSC + `5,000` 32-bit `spsc32` exercising `RingStorageU32` across `u32::MAX -> 0` + `5,000` GCRA) executed step-by-step against the native compiled Lean executable (`lake exe spec-oracle`) with `0` divergence, including per-step verification that every finite `retry_after_ns` admits on retry and that `gcra_remaining_cells_pure` admits at `cost = remaining` and rejects at `cost = remaining + 1`.
@@ -120,24 +120,25 @@ assert_eq!(limiter.remaining_cells(1_000), 3);
 
 For stack/scoped use without `'static`, call `RingStorage::split(&mut storage)`. With `--features alloc`, `new_spsc::<T, CAP>()` and `new_spsc_u32::<T, CAP>()` return `Arc`-backed `(OwnedProducer, OwnedConsumer)` handles. Both `RingStorage` (native width) and `RingStorageU32` (explicit `AtomicU32` on every host, plus `split_static_u32`) share one parameterized `RingStorageCore<T, I: RingIndex, CAP>` implementation with `0` duplicated `unsafe` code; on 32-bit targets without 64-bit atomics (`thumbv7em-none-eabihf`, `wasm32-unknown-unknown`), `RingStorage` automatically resolves to `RingStorageU32` (`0` spinlocks) and `gcra_decide_pure` stays available without atomics.
 
-## Reproducing Every Verification Gate
+## Reproducing Every Verification Gate (`v0.2.0`, Offline by Default)
 
 ```bash
 ./scripts/verify.sh
 ```
 
-Individual entrypoints:
+Individual offline entrypoints (`CARGO_NET_OFFLINE=true`):
 
 ```bash
-lake build && lake exe verify-axioms                                             # Lean 4 proofs + SpecPin + axiom gate
-cargo +1.85.0 clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo +1.85.0 build -p lean-verified-ringbuf --no-default-features --locked --target thumbv7em-none-eabihf
-cargo +1.85.0 build -p lean-verified-ringbuf --no-default-features --locked --target wasm32-unknown-unknown
-cargo +1.85.0 test -p spec-diff-runner --release --locked -- --nocapture         # 20,000 Lean <-> Rust differential traces
-RUSTFLAGS="--cfg loom" cargo +1.85.0 test -p lean-verified-ringbuf --release --test loom_spsc --locked
-cargo +nightly-2026-12-22 miri test -p lean-verified-ringbuf --all-features --locked
-MIRIFLAGS="-Zmiri-tree-borrows" cargo +nightly-2026-12-22 miri test -p lean-verified-ringbuf --all-features --locked
-cargo bench -p lean-verified-ringbuf --bench ring_gcra_bench --locked && python3 scripts/check_bench_budget.py
+lake build && lake exe verify-axioms                                             # 64 Lean 4 theorem/pin targets across 5 modules
+cargo +1.85.0 fmt --all -- --check
+cargo +1.85.0 clippy --workspace --all-targets --all-features --offline --locked -- -D warnings
+cargo +1.85.0 build -p lean-verified-ringbuf --no-default-features --offline --locked --target thumbv7em-none-eabihf
+cargo +1.85.0 build -p lean-verified-ringbuf --no-default-features --offline --locked --target wasm32-unknown-unknown
+cargo +1.85.0 test -p spec-diff-runner --release --offline --locked -- --nocapture  # 20,000 Lean <-> Rust differential traces
+RUSTFLAGS="--cfg loom" cargo +1.85.0 test -p lean-verified-ringbuf --release --test loom_spsc --offline --locked
+cargo +nightly-2026-12-22 miri test -p lean-verified-ringbuf --all-features --offline --locked
+MIRIFLAGS="-Zmiri-tree-borrows" cargo +nightly-2026-12-22 miri test -p lean-verified-ringbuf --all-features --offline --locked
+cargo +1.85.0 bench -p lean-verified-ringbuf --bench ring_gcra_bench --offline --locked && python3 scripts/check_bench_budget.py
 ```
 
 ## License

@@ -7,7 +7,8 @@
   3. Transitive kernel constant closure of each theorem's type & proof has zero `unsafe` constants.
   4. Verified proof modules contain zero `unsafe`, `axiom`, or `opaque` declarations (including
      `private` user declarations; only compiler-generated LCNF IR suffixes are excluded).
-  5. Source guard rejects `debug.skipKernelTC` in verified `.lean` files.
+  5. Source guard rejects `debug.skipKernelTC`, `implemented_by`, and `@[extern` in verified `.lean` files.
+  6. Enforces exact expected target count (`defaultTargets.length == 64` across 5 verified modules).
 -/
 import Lean
 import VerifiedRingbuf.BitVecLemmas
@@ -200,6 +201,7 @@ private def checkModuleClean (env : Environment) (modName : Name) : IO Bool := d
   return ok
 
 private def checkSourceGuard : IO Bool := do
+  let forbiddenTokens : List String := ["debug.skipKernelTC", "implemented_by", "@[extern"]
   let mut ok := true
   for path in verifiedSourceFiles do
     let fp : System.FilePath := path
@@ -208,11 +210,12 @@ private def checkSourceGuard : IO Bool := do
       ok := false
     else
       let contents ← IO.FS.readFile fp
-      if (contents.splitOn "debug.skipKernelTC").length > 1 then
-        IO.eprintln s!"FAIL: forbidden debug.skipKernelTC option in {path}"
-        ok := false
+      for tok in forbiddenTokens do
+        if (contents.splitOn tok).length > 1 then
+          IO.eprintln s!"FAIL: forbidden token `{tok}` in {path}"
+          ok := false
   if ok then
-    IO.println s!"OK   source guard passed ({verifiedSourceFiles.length} files, 0 debug.skipKernelTC)"
+    IO.println s!"OK   source guard passed ({verifiedSourceFiles.length} files, 0 debug.skipKernelTC, 0 implemented_by, 0 @[extern)"
   return ok
 
 def main (args : List String) : IO UInt32 := do
@@ -224,6 +227,9 @@ def main (args : List String) : IO UInt32 := do
   let env ← importModules imports {}
   let targets := defaultTargets ++ extraTargets
   let mut allOk ← checkSourceGuard
+  if defaultTargets.length != 64 then
+    IO.eprintln s!"FAIL: expected 64 default theorem/pin targets, got {defaultTargets.length}"
+    allOk := false
   for m in verifiedModules do
     if !(← checkModuleClean env m) then allOk := false
   for t in targets do

@@ -446,3 +446,123 @@ fn verify_script_and_bench_budget_honor_external_cargo_target_dir() {
         );
     }
 }
+
+#[test]
+fn gcra_module_forbids_unsafe_code() {
+    let root = workspace_root();
+    let lib_rs_path = root.join("crates/lean-verified-ringbuf/src/lib.rs");
+    let lib_rs = fs::read_to_string(&lib_rs_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", lib_rs_path.display()));
+
+    let code_lines: Vec<&str> = lib_rs
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("//"))
+        .collect();
+
+    let gcra_pos = code_lines
+        .iter()
+        .position(|&line| line == "mod gcra;")
+        .expect("crates/lean-verified-ringbuf/src/lib.rs must declare `mod gcra;`");
+    assert!(
+        gcra_pos > 0 && code_lines[gcra_pos - 1] == "#[forbid(unsafe_code)]",
+        "`#[forbid(unsafe_code)]` must immediately precede `mod gcra;` in lib.rs"
+    );
+}
+
+#[test]
+fn workspace_version_zero_runtime_deps_and_lockfile_consistency() {
+    let root = workspace_root();
+
+    // 1. Workspace Cargo.toml version == "0.2.0"
+    let root_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml");
+    let mut section = String::new();
+    let mut workspace_version: Option<String> = None;
+    for raw_line in root_toml.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].trim().to_owned();
+            continue;
+        }
+        if section == "workspace.package" {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim() == "version" {
+                    workspace_version = Some(v.trim().trim_matches('"').to_owned());
+                }
+            }
+        }
+    }
+    assert_eq!(
+        workspace_version.as_deref(),
+        Some("0.2.0"),
+        "root Cargo.toml [workspace.package].version must be 0.2.0"
+    );
+
+    // 2. Cargo.lock workspace package entries match "0.2.0"
+    let cargo_lock = fs::read_to_string(root.join("Cargo.lock")).expect("read Cargo.lock");
+    for pkg in ["lean-verified-ringbuf", "spec-diff-runner"] {
+        let expected = format!("name = \"{pkg}\"\nversion = \"0.2.0\"");
+        assert!(
+            cargo_lock.contains(&expected),
+            "Cargo.lock must pin workspace package `{pkg}` at version 0.2.0"
+        );
+    }
+
+    // 3. Core crate Cargo.toml has zero non-loom runtime dependencies
+    let core_toml = fs::read_to_string(root.join("crates/lean-verified-ringbuf/Cargo.toml"))
+        .expect("read core Cargo.toml");
+    let mut cur_sec = String::new();
+    let mut runtime_deps = Vec::new();
+    let mut loom_deps = Vec::new();
+    let mut other_target_deps = Vec::new();
+    for raw_line in core_toml.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            cur_sec = line[1..line.len() - 1].trim().to_owned();
+            if let Some(pkg) = cur_sec.strip_prefix("dependencies.") {
+                runtime_deps.push(pkg.trim().to_owned());
+            }
+            continue;
+        }
+        if let Some((key, _)) = line.split_once('=') {
+            let key = key.trim().trim_matches('"').trim_matches('\'').to_owned();
+            if cur_sec == "dependencies" {
+                runtime_deps.push(key);
+            } else if cur_sec == "target.'cfg(loom)'.dependencies" {
+                loom_deps.push(key);
+            } else if cur_sec.starts_with("target.") && cur_sec.ends_with(".dependencies") {
+                other_target_deps.push(format!("{cur_sec}:{key}"));
+            }
+        }
+    }
+    assert!(
+        runtime_deps.is_empty(),
+        "core crate must have zero runtime [dependencies], found: {runtime_deps:?}"
+    );
+    assert_eq!(
+        loom_deps,
+        vec!["loom".to_owned()],
+        "core crate cfg(loom) dependencies must contain only `loom`"
+    );
+    assert!(
+        other_target_deps.is_empty(),
+        "core crate must have zero unexpected target dependencies: {other_target_deps:?}"
+    );
+
+    // 4. lake-manifest.json has zero external Lean packages
+    let lake_manifest_raw =
+        fs::read_to_string(root.join("lake-manifest.json")).expect("read lake-manifest.json");
+    let lake_manifest: serde_json::Value =
+        serde_json::from_str(&lake_manifest_raw).expect("parse lake-manifest.json");
+    assert_eq!(
+        lake_manifest["packages"].as_array().map(Vec::len),
+        Some(0),
+        "lake-manifest.json must declare zero external Lean packages"
+    );
+}
