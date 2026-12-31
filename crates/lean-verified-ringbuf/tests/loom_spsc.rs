@@ -329,10 +329,106 @@ fn loom_release_concurrent_push_full_ring_no_race() {
         });
 
         // Exercises DiscardGuard ordering: slot drop must complete strictly before Release on head.
-        assert_eq!(rx.loom_release_discard(1), 1);
+        assert_eq!(rx.discard(1), 1);
         drop(rx);
 
         producer.join().unwrap();
         assert_eq!(drops.load(Ordering::Acquire), 3);
+    });
+}
+
+#[test]
+fn loom_concurrent_peek_with_discard_drop_zero_leaks() {
+    loom::model(|| {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (mut tx, mut rx) = new_spsc_with_initial_index::<DropItem, 2>(u64::MAX - 1);
+        assert!(tx.try_push(DropItem::new(10, &drops)).is_ok());
+        assert!(tx.try_push(DropItem::new(20, &drops)).is_ok());
+
+        let p_drops = Arc::clone(&drops);
+        let producer = thread::spawn(move || {
+            let _ = tx.try_push(DropItem::new(30, &p_drops));
+            drop(tx);
+        });
+
+        assert_eq!(rx.peek_with(|item| item.val), Some(10));
+        assert_eq!(rx.discard(1), 1);
+        if let Some(next_val) = rx.peek_with(|item| item.val) {
+            assert_eq!(next_val, 20);
+        }
+        drop(rx);
+
+        producer.join().unwrap();
+        assert_eq!(drops.load(Ordering::Acquire), 3);
+    });
+}
+
+#[test]
+fn loom_concurrent_peek_slice_copy_discard_wraparound() {
+    loom::model(|| {
+        let (mut tx, mut rx) = new_spsc_with_initial_index::<u64, 4>(u64::MAX - 1);
+
+        let producer = thread::spawn(move || {
+            let data = [1u64, 2, 3, 4, 5];
+            let mut sent = 0;
+            while sent < data.len() {
+                let n = tx.push_slice(&data[sent..]);
+                sent += n;
+                if n == 0 {
+                    thread::yield_now();
+                }
+            }
+        });
+
+        let mut received = Vec::with_capacity(5);
+        let mut buf = [0u64; 3];
+        while received.len() < 5 {
+            let n = rx.peek_slice(&mut buf);
+            if n > 0 {
+                received.extend_from_slice(&buf[..n]);
+                assert_eq!(rx.discard(n), n);
+            } else {
+                thread::yield_now();
+            }
+        }
+
+        producer.join().unwrap();
+        assert_eq!(received, vec![1, 2, 3, 4, 5]);
+        assert_eq!(rx.metrics().discarded_total, 5);
+    });
+}
+
+#[test]
+fn loom_watermark_bounds_and_conservation() {
+    loom::model(|| {
+        let (mut tx, mut rx) = new_spsc_with_initial_index::<u64, 2>(u64::MAX - 1);
+
+        let producer = thread::spawn(move || {
+            let _ = tx.try_push(1);
+            let _ = tx.try_push(2);
+            let _ = tx.try_push(3);
+            assert!(tx.metrics().high_watermark <= tx.capacity());
+            tx.reset_watermark();
+            assert_eq!(tx.metrics().high_watermark, 0);
+            let _ = tx.available_slots();
+            assert!(tx.metrics().high_watermark <= tx.capacity());
+            tx.metrics()
+        });
+
+        let _ = rx.try_pop();
+        let _ = rx.discard(1);
+        assert!(rx.metrics().high_watermark <= rx.capacity());
+        rx.reset_watermark();
+        assert_eq!(rx.metrics().high_watermark, 0);
+        let _ = rx.readable_len();
+        assert!(rx.metrics().high_watermark <= rx.capacity());
+
+        let pm = producer.join().unwrap();
+        let remaining = rx.readable_len() as u64;
+        let cm = rx.metrics();
+        assert_eq!(
+            pm.pushed_total,
+            cm.popped_total + cm.discarded_total + remaining
+        );
     });
 }

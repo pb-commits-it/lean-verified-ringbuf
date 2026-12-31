@@ -129,4 +129,97 @@ theorem pin_spsc_two_segment_push_pop_equiv :
       stepPopTwoSeg r count = stepSpsc r (.popSlice count) :=
   @spsc_two_segment_push_pop_equiv
 
+theorem pin_spsc_ext_conservative_projection :
+    ∀ {k : Nat} {α : Type} (_hk : 1 ≤ k ∧ k ≤ 31)
+      (initIdx : UInt64) (ops : List (SpscOp α)),
+      (runSpscExtFrom k initIdx (ops.map SpscExtOp.base)).core = runSpscFrom k initIdx ops ∧
+      (runExtListModel (1 <<< k) (ops.map SpscExtOp.base)).core = runListModel (1 <<< k) ops :=
+  @spsc_ext_conservative_projection
+
+theorem pin_spsc_peek_preserves_ring_and_matches_prefix :
+    ∀ {k : Nat} {α : Type} (_hk : 1 ≤ k ∧ k ≤ 31)
+      (initIdx : UInt64) (prefixOps : List (SpscExtOp α)) (count : Nat),
+      let r := runSpscExtFrom k initIdx prefixOps
+      let m := runExtListModel (1 <<< k) prefixOps
+      (stepSpscExt r .peek).core = r.core ∧
+      (stepSpscExt r .peek).peeked = r.peeked ++ [m.core.queue.head?] ∧
+      (stepSpscExt r (.peekSlice count)).core = r.core ∧
+      (stepSpscExt r (.peekSlice count)).peeked = r.peeked ++ (m.core.queue.take count).map some :=
+  @spsc_peek_preserves_ring_and_matches_prefix
+
+theorem pin_spsc_discard_refines_drop :
+    ∀ {k : Nat} {α : Type} (_hk : 1 ≤ k ∧ k ≤ 31)
+      (initIdx : UInt64) (prefixOps : List (SpscExtOp α)) (count : Nat),
+      let r := runSpscExtFrom k initIdx prefixOps
+      let m := runExtListModel (1 <<< k) prefixOps
+      let r' := stepSpscExt r (.discard count)
+      let m' := stepExtList m (.discard count)
+      let n := min count (r.core.tail - r.core.head).toNat
+      r'.core.head = r.core.head + n.toUInt64 ∧
+      r'.core.tail = r.core.tail ∧
+      r'.discardedTotal = r.discardedTotal + n ∧
+      ExtRingRefines r' m' :=
+  @spsc_discard_refines_drop
+
+theorem pin_spsc_consumer_watermark_lower_bound :
+    ∀ {k : Nat} {α : Type} (_hk : 1 ≤ k ∧ k ≤ 31)
+      (initIdx : UInt64) (ops : List (SpscExtOp α)) (tSnap : UInt64)
+      (_hcausal : (tSnap - (runSpscExtFrom k initIdx ops).core.head).toNat ≤
+        ((runSpscExtFrom k initIdx ops).core.tail - (runSpscExtFrom k initIdx ops).core.head).toNat),
+      let r := runSpscExtFrom k initIdx ops
+      r.consHwm ≤ r.trueHwm ∧
+      max r.consHwm (tSnap - r.core.head).toNat ≤ r.trueHwm ∧
+      r.trueHwm ≤ 2 ^ k :=
+  @spsc_consumer_watermark_lower_bound
+
+theorem pin_spsc_producer_refreshed_watermark_sound :
+    ∀ {k : Nat} {α : Type} (_hk : 1 ≤ k ∧ k ≤ 31)
+      (initIdx : UInt64) (ops : List (SpscExtOp α)) (hSnap : UInt64)
+      (_hcausal : ((runSpscExtFrom k initIdx ops).core.head - hSnap).toNat +
+        ((runSpscExtFrom k initIdx ops).core.tail - (runSpscExtFrom k initIdx ops).core.head).toNat =
+        ((runSpscExtFrom k initIdx ops).core.tail - hSnap).toNat)
+      (_hcapBound : ((runSpscExtFrom k initIdx ops).core.tail - hSnap).toNat ≤ 2 ^ k),
+      let r := runSpscExtFrom k initIdx ops
+      let trueLen := (r.core.tail - r.core.head).toNat
+      let sampledOcc := (r.core.tail - hSnap).toNat
+      trueLen ≤ sampledOcc ∧
+      sampledOcc ≤ 2 ^ k ∧
+      max r.prodHwm sampledOcc ≤ 2 ^ k ∧
+      r.prodHwm ≤ 2 ^ k :=
+  @spsc_producer_refreshed_watermark_sound
+
+theorem pin_spsc_watermark_epoch_monotone :
+    ∀ {k : Nat} {α : Type} (_hk : 1 ≤ k ∧ k ≤ 31)
+      (initIdx : UInt64) (prefixOps epochOps : List (SpscExtOp α)),
+      let r0 := runSpscExtFrom k initIdx prefixOps
+      let r1 := runSpscExtFrom k initIdx (prefixOps ++ epochOps)
+      ((∀ op ∈ epochOps, op ≠ .resetProdWatermark) → r0.prodHwm ≤ r1.prodHwm ∧ r1.prodHwm ≤ 2 ^ k) ∧
+      ((∀ op ∈ epochOps, op ≠ .resetConsWatermark) → r0.consHwm ≤ r1.consHwm ∧ r1.consHwm ≤ 2 ^ k) ∧
+      (stepSpscExt r0 .resetProdWatermark).prodHwm = 0 ∧
+      (stepSpscExt r0 .resetConsWatermark).consHwm = 0 :=
+  @spsc_watermark_epoch_monotone
+
+theorem pin_spsc_telemetry_conservation :
+    ∀ {k : Nat} {α : Type} (_hk : 1 ≤ k ∧ k ≤ 31)
+      (initIdx : UInt64) (ops : List (SpscExtOp α)),
+      let r := runSpscExtFrom k initIdx ops
+      r.pushedTotal = r.poppedTotal + r.discardedTotal + (r.core.tail - r.core.head).toNat :=
+  @spsc_telemetry_conservation
+
+theorem pin_spsc_ext_observation_refinement_from :
+    ∀ {k : Nat} {α : Type} (_hk : 1 ≤ k ∧ k ≤ 31)
+      (initIdx : UInt64) (ops : List (SpscExtOp α)),
+      let r := runSpscExtFrom k initIdx ops
+      let m := runExtListModel (1 <<< k) ops
+      r.core.popped = m.core.popped ∧
+      r.peeked = m.peeked ∧
+      r.trueHwm = m.trueHwm ∧
+      r.pushedTotal = m.pushedTotal ∧
+      r.poppedTotal = m.poppedTotal ∧
+      r.discardedTotal = m.discardedTotal ∧
+      r.consHwm ≤ r.trueHwm ∧
+      r.trueHwm ≤ 2 ^ k ∧
+      r.prodHwm ≤ 2 ^ k :=
+  @spsc_ext_observation_refinement_from
+
 end VerifiedRingbuf.SpecPin

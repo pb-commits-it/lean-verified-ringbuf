@@ -92,6 +92,13 @@ pub enum WireSpscOp {
     Pop,
     PushSlice { vs: Vec<String> },
     PopSlice { n: usize },
+    Peek,
+    PeekSlice { n: usize },
+    Discard { n: usize },
+    AvailableSlots,
+    ReadableLen,
+    ResetProdWatermark,
+    ResetConsWatermark,
 }
 
 /// SPSC trace request sent to `spec-oracle`.
@@ -109,6 +116,24 @@ pub struct SpscTraceResp {
     pub ok: bool,
     #[serde(default)]
     pub results: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub prod_hwm: usize,
+    #[serde(default)]
+    pub cons_hwm: usize,
+    #[serde(default)]
+    pub true_hwm: usize,
+    #[serde(default)]
+    pub pushed: u64,
+    #[serde(default)]
+    pub popped: u64,
+    #[serde(default)]
+    pub discarded: u64,
+    #[serde(default)]
+    pub full_rejections: u64,
+    #[serde(default)]
+    pub empty_polls: u64,
+    #[serde(default)]
+    pub len: usize,
     #[serde(default)]
     pub error: Option<String>,
 }

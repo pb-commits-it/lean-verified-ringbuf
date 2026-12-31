@@ -30,6 +30,14 @@ private def defaultTargets : List Name :=
   , ``VerifiedRingbuf.Spsc.spsc_two_segment_index_bijection
   , ``VerifiedRingbuf.Spsc.spsc_two_segment_disjoint_from_live
   , ``VerifiedRingbuf.Spsc.spsc_two_segment_push_pop_equiv
+  , ``VerifiedRingbuf.Spsc.spsc_ext_conservative_projection
+  , ``VerifiedRingbuf.Spsc.spsc_peek_preserves_ring_and_matches_prefix
+  , ``VerifiedRingbuf.Spsc.spsc_discard_refines_drop
+  , ``VerifiedRingbuf.Spsc.spsc_consumer_watermark_lower_bound
+  , ``VerifiedRingbuf.Spsc.spsc_producer_refreshed_watermark_sound
+  , ``VerifiedRingbuf.Spsc.spsc_watermark_epoch_monotone
+  , ``VerifiedRingbuf.Spsc.spsc_telemetry_conservation
+  , ``VerifiedRingbuf.Spsc.spsc_ext_observation_refinement_from
   , ``VerifiedRingbuf.Gcra.gcra_tat_monotone
   , ``VerifiedRingbuf.Gcra.gcra_overflow_safe
   , ``VerifiedRingbuf.Gcra.gcra_retry_after_zero_iff_allowed
@@ -46,6 +54,14 @@ private def defaultTargets : List Name :=
   , ``VerifiedRingbuf.SpecPin.pin_spsc_two_segment_index_bijection
   , ``VerifiedRingbuf.SpecPin.pin_spsc_two_segment_disjoint_from_live
   , ``VerifiedRingbuf.SpecPin.pin_spsc_two_segment_push_pop_equiv
+  , ``VerifiedRingbuf.SpecPin.pin_spsc_ext_conservative_projection
+  , ``VerifiedRingbuf.SpecPin.pin_spsc_peek_preserves_ring_and_matches_prefix
+  , ``VerifiedRingbuf.SpecPin.pin_spsc_discard_refines_drop
+  , ``VerifiedRingbuf.SpecPin.pin_spsc_consumer_watermark_lower_bound
+  , ``VerifiedRingbuf.SpecPin.pin_spsc_producer_refreshed_watermark_sound
+  , ``VerifiedRingbuf.SpecPin.pin_spsc_watermark_epoch_monotone
+  , ``VerifiedRingbuf.SpecPin.pin_spsc_telemetry_conservation
+  , ``VerifiedRingbuf.SpecPin.pin_spsc_ext_observation_refinement_from
   , ``VerifiedRingbuf.SpecPin.pin_gcra_tat_monotone
   , ``VerifiedRingbuf.SpecPin.pin_gcra_overflow_safe
   , ``VerifiedRingbuf.SpecPin.pin_gcra_retry_after_zero_iff_allowed

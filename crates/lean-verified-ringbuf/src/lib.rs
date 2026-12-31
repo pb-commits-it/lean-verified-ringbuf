@@ -99,7 +99,9 @@ mod owned;
 #[cfg(any(loom, target_has_atomic = "64"))]
 pub use gcra::AtomicGcra;
 pub use gcra::{gcra_decide_pure, GcraConfig, GcraDecision};
-pub use spsc::{split_static, CachePadded, Consumer, Producer, RingStorage};
+pub use spsc::{
+    split_static, CachePadded, Consumer, ConsumerMetrics, Producer, ProducerMetrics, RingStorage,
+};
 #[cfg(not(loom))]
 pub use spsc::{ReadGrant, WriteGrant};
 

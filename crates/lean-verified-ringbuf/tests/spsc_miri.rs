@@ -550,3 +550,167 @@ fn spsc_concurrent_two_thread_grant_streaming() {
         assert_eq!(received, expected);
     });
 }
+
+#[test]
+fn spsc_peek_discard_and_telemetry_wraparound() {
+    let mut storage = RingStorage::<u64, 4>::new_with_initial_index(u64::MAX - 1);
+    let (mut tx, mut rx) = storage.split();
+
+    assert_eq!(tx.capacity(), 4);
+    assert_eq!(rx.capacity(), 4);
+    assert!(rx.is_empty());
+    assert!(!tx.is_full());
+    assert_eq!(rx.peek(), None);
+    assert_eq!(rx.peek_with(|&v| v), None);
+
+    assert_eq!(tx.push_slice(&[10, 20, 30, 40]), 4);
+    assert!(tx.is_full());
+    assert_eq!(tx.try_push(50), Err(50));
+    assert_eq!(tx.metrics().full_rejections, 1);
+    assert_eq!(tx.metrics().high_watermark, 4);
+
+    assert_eq!(rx.peek(), Some(&10));
+    assert_eq!(rx.peek_with(|&v| v + 1), Some(11));
+
+    let mut peek_buf = [0u64; 3];
+    assert_eq!(rx.peek_slice(&mut peek_buf), 3);
+    assert_eq!(peek_buf, [10, 20, 30]);
+    assert_eq!(rx.readable_len(), 4);
+
+    // O(1) Copy discard across wrap-around.
+    assert_eq!(rx.discard(2), 2);
+    assert_eq!(rx.peek(), Some(&30));
+    assert_eq!(tx.push_slice(&[50, 60]), 2);
+
+    let mut all = [0u64; 4];
+    assert_eq!(rx.peek_slice(&mut all), 4);
+    assert_eq!(all, [30, 40, 50, 60]);
+    assert_eq!(rx.try_pop(), Some(30));
+    assert_eq!(rx.discard(2), 2);
+    assert_eq!(rx.try_pop(), Some(60));
+    assert_eq!(rx.try_pop(), None);
+
+    let pm = tx.metrics();
+    let cm = rx.metrics();
+    assert_eq!(pm.pushed_total, 6);
+    assert_eq!(cm.popped_total, 2);
+    assert_eq!(cm.discarded_total, 4);
+    assert_eq!(cm.empty_polls, 1);
+    assert_eq!(
+        pm.pushed_total,
+        cm.popped_total + cm.discarded_total + rx.readable_len() as u64
+    );
+
+    tx.reset_watermark();
+    rx.reset_watermark();
+    assert_eq!(tx.metrics().high_watermark, 0);
+    assert_eq!(rx.metrics().high_watermark, 0);
+
+    // ZST discard
+    let mut zst = RingStorage::<(), 4>::new_with_initial_index(u64::MAX - 1);
+    let (mut ztx, mut zrx) = zst.split();
+    assert_eq!(ztx.push_slice(&[(), (), ()]), 3);
+    assert_eq!(zrx.discard(2), 2);
+    assert_eq!(zrx.readable_len(), 1);
+}
+
+#[test]
+fn spsc_discard_drop_tracker_and_panic_unwind_safety() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    {
+        let mut storage = RingStorage::<DropTracker, 4>::new_with_initial_index(u64::MAX - 1);
+        let (mut tx, mut rx) = storage.split();
+        for id in 0u64..4 {
+            assert!(tx.try_push(DropTracker::new(id, &drops)).is_ok());
+        }
+        assert_eq!(rx.peek().unwrap().id, 0);
+        assert_eq!(rx.discard(2), 2);
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+        assert_eq!(rx.peek().unwrap().id, 2);
+        assert_eq!(rx.try_pop().unwrap().id, 2);
+        assert_eq!(drops.load(Ordering::Relaxed), 3);
+    }
+    assert_eq!(drops.load(Ordering::Relaxed), 4);
+
+    // Panicking T::drop inside Consumer::discard preserves exact conservation and zero double-drops.
+    struct PanicOnId {
+        id: u64,
+        drops: Arc<AtomicUsize>,
+    }
+    impl Drop for PanicOnId {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+            if self.id == 1 {
+                panic!("intentional discard drop panic on id 1");
+            }
+        }
+    }
+
+    let pdrops = Arc::new(AtomicUsize::new(0));
+    let mut storage = RingStorage::<PanicOnId, 4>::new_with_initial_index(u64::MAX - 1);
+    let (mut tx, mut rx) = storage.split();
+    for id in 0u64..4 {
+        assert!(tx
+            .try_push(PanicOnId {
+                id,
+                drops: Arc::clone(&pdrops),
+            })
+            .is_ok());
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = rx.discard(3);
+    }));
+    assert!(res.is_err());
+    assert_eq!(pdrops.load(Ordering::Relaxed), 2);
+    assert_eq!(rx.metrics().discarded_total, 2);
+    assert_eq!(rx.readable_len(), 2);
+    assert_eq!(
+        tx.metrics().pushed_total,
+        rx.metrics().popped_total + rx.metrics().discarded_total + rx.readable_len() as u64
+    );
+    assert_eq!(rx.try_pop().unwrap().id, 2);
+    assert_eq!(pdrops.load(Ordering::Relaxed), 3);
+    drop(tx);
+    drop(rx);
+    assert_eq!(pdrops.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn spsc_concurrent_peek_discard_and_push_threads() {
+    let mut storage = RingStorage::<u64, 8>::new_with_initial_index(u64::MAX - 3);
+    let (mut tx, mut rx) = storage.split();
+    let total = 64u64;
+
+    thread::scope(|s| {
+        let prod = s.spawn(move || {
+            for v in 0..total {
+                while tx.try_push(v).is_err() {
+                    thread::yield_now();
+                }
+            }
+            tx.metrics()
+        });
+
+        let cons = s.spawn(move || {
+            let mut seen = Vec::with_capacity(total as usize);
+            while seen.len() < total as usize {
+                if let Some(&v) = rx.peek() {
+                    seen.push(v);
+                    assert_eq!(rx.discard(1), 1);
+                } else {
+                    thread::yield_now();
+                }
+            }
+            (seen, rx.metrics(), rx.readable_len())
+        });
+
+        let pm = prod.join().unwrap();
+        let (seen, cm, rem) = cons.join().unwrap();
+        let expected: Vec<u64> = (0..total).collect();
+        assert_eq!(seen, expected);
+        assert_eq!(rem, 0);
+        assert!(pm.high_watermark <= 8);
+        assert!(cm.high_watermark <= 8);
+        assert_eq!(pm.pushed_total, cm.popped_total + cm.discarded_total);
+    });
+}

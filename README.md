@@ -14,10 +14,10 @@ Lock-free ring buffers and nanosecond rate limiters fail in the corners: `u64::M
 
 This crate closes those gaps across four independent verification layers:
 
-1. **Lean 4.16.0 kernel proofs (`VerifiedRingbuf/*.lean`):** `66` source-written theorems across 4 modules (`BitVecLemmas`: 11, `Spsc`: 25, `Gcra`: 14, `SpecPin`: 16 frozen statement pins; `144` total kernel `thmInfo` constants including Lean-generated equation lemmas) verified by `lake exe verify-axioms` (`32` theorem/pin targets) using transitive `Lean.CollectAxioms`, a transitive kernel `isUnsafe` walk, frozen `SpecPin` statement pins, private-declaration checks, and a `debug.skipKernelTC` source guard.
-2. **Exhaustive concurrency model checking (`loom`):** 10 `loom::model` schedules verifying causal `UnsafeCell` non-aliasing, `Acquire`/`Release` visibility across `u64::MAX` wrap-around, two-segment slice batching, race-free `DiscardGuard` release vs concurrent push on a full ring, two-thread concurrent endpoint drops with `0` leaks, and `AtomicGcra` CAS burst enforcement.
-3. **Undefined-behavior & provenance checking (`Miri`):** Both Stacked Borrows and Tree Borrows (`-Zmiri-tree-borrows`) on pinned `nightly-2026-12-22` over `u64::MAX - 3 ..= u64::MAX + 8` wrap-around, two-segment bulk copy across every start offset, zero-copy `WriteGrant`/`ReadGrant` with `Cell<u64>`, `split_static`, re-split after `mem::forget`, panicking `Drop`/`commit_with`/`release` unwind safety, zero-sized types, and concurrent threads.
-4. **Differential Lean ↔ Rust oracle testing (`spec-diff-runner`):** `10,000` `proptest` traces (`5,000` SPSC + `5,000` GCRA) executed step-by-step against the native compiled Lean executable (`lake exe spec-oracle`) in `0.65 s` with `0` divergence, including per-step verification that every finite `retry_after_ns` admits on retry.
+1. **Lean 4.16.0 kernel proofs (`VerifiedRingbuf/*.lean`):** `97` source-written theorems across 4 modules (`BitVecLemmas`: 11, `Spsc`: 48, `Gcra`: 14, `SpecPin`: 24 frozen statement pins; `313` total kernel `thmInfo` constants including Lean-generated equation lemmas) verified by `lake exe verify-axioms` (`48` theorem/pin targets) using transitive `Lean.CollectAxioms`, a transitive kernel `isUnsafe` walk, frozen `SpecPin` statement pins, private-declaration checks, and a `debug.skipKernelTC` source guard.
+2. **Exhaustive concurrency model checking (`loom`):** 13 `loom::model` schedules verifying causal `UnsafeCell` non-aliasing, `Acquire`/`Release` visibility across `u64::MAX` wrap-around, two-segment slice batching, race-free `DiscardGuard` release/discard vs concurrent push on a full ring, `peek_with`/`peek_slice` + `discard` wrap-around, watermark bounds & element conservation, two-thread concurrent endpoint drops with `0` leaks, and `AtomicGcra` CAS burst enforcement.
+3. **Undefined-behavior & provenance checking (`Miri`):** Both Stacked Borrows and Tree Borrows (`-Zmiri-tree-borrows`) on pinned `nightly-2026-12-22` over `u64::MAX - 3 ..= u64::MAX + 8` wrap-around, two-segment bulk copy across every start offset, zero-copy `WriteGrant`/`ReadGrant` with `Cell<u64>`, non-destructive `peek`/`peek_with`/`peek_slice`, `discard` unwind safety, `split_static`, re-split after `mem::forget`, panicking `Drop`/`commit_with`/`release` unwind safety, zero-sized types, and concurrent threads.
+4. **Differential Lean ↔ Rust oracle testing (`spec-diff-runner`):** `15,000` `proptest` traces (`5,000` legacy SPSC + `5,000` extended SPSC covering `peek`/`peek_slice`/`discard`/refresh-sampled watermarks/resets + `5,000` GCRA) executed step-by-step against the native compiled Lean executable (`lake exe spec-oracle`) with `0` divergence, including per-step verification that every finite `retry_after_ns` admits on retry.
 
 ## Two Subtle GCRA Failure Modes Ruled Out by Formal Proofs
 
@@ -36,6 +36,14 @@ This crate closes those gaps across four independent verification layers:
 | `Spsc.spsc_two_segment_index_bijection` | `propext, Quot.sound, Classical.choice` | Contiguous offsets `start + j` and `j` equal masked `(idx + offset) & MASK` across `u64::MAX -> 0` |
 | `Spsc.spsc_two_segment_disjoint_from_live` | `propext, Quot.sound, Classical.choice` | Concurrent `WriteGrant`/`push_slice` segments disjoint from `ReadGrant`/`pop_slice` live segments & mutually disjoint |
 | `Spsc.spsc_two_segment_push_pop_equiv` | `propext, Quot.sound, Classical.choice` | Two-segment bulk copy refines bounded FIFO `push_slice`/`pop_slice` bit-for-bit |
+| `Spsc.spsc_ext_conservative_projection` | `propext, Quot.sound, Classical.choice` | Lifting base `SpscOp` traces into `SpscExtRing`/`ExtListModel` projects identically back to untouched base specs |
+| `Spsc.spsc_peek_preserves_ring_and_matches_prefix` | `propext, Quot.sound, Classical.choice` | `peek`/`peek_with`/`peek_slice` leave `head`/`tail`/`slots` unchanged and match exact FIFO prefix across wrap-around |
+| `Spsc.spsc_discard_refines_drop` | `propext, Quot.sound, Classical.choice` | `discard(count)` advances `head` by `min(count, len)`, drops exact prefix, preserves `ExtRingRefines` |
+| `Spsc.spsc_consumer_watermark_lower_bound` | `propext, Quot.sound, Classical.choice` | Consumer refresh-sampled `high_watermark` is an exact lower bound on true peak (`0 <= cons_hwm <= true_hwm <= CAP`) |
+| `Spsc.spsc_producer_refreshed_watermark_sound` | `propext, Quot.sound, Classical.choice` | Producer refresh samples upper-bound true occupancy at refresh instants (`true_len <= sampled_occ <= CAP`, sparse on light load, not exact global peak) |
+| `Spsc.spsc_watermark_epoch_monotone` | `propext, Quot.sound, Classical.choice` | Watermarks are monotonically non-decreasing (`<= CAP`) within each reset-free epoch and reset to `0` on `reset_watermark()` |
+| `Spsc.spsc_telemetry_conservation` | `propext, Quot.sound, Classical.choice` | Exact element conservation `pushed_total == popped_total + discarded_total + len` across all ops and wraps |
+| `Spsc.spsc_ext_observation_refinement_from` | `propext, Quot.sound, Classical.choice` | Joint refinement of `popped`, `peeked`, `true_hwm`, counters, and watermark bounds from any wrapping `initIdx` |
 | `Gcra.gcra_tat_monotone` | `propext, Quot.sound` | `AtomicGcra::check_and_update` CAS state monotonicity under clock skew & overflow |
 | `Gcra.gcra_overflow_safe` | `propext, Quot.sound, Classical.choice` | Zero wrap-around or saturation loss on every admitted `gcra_decide_pure` step |
 | `Gcra.gcra_retry_after_zero_iff_allowed` | `propext, Quot.sound` | `GcraDecision::retry_after_ns == 0` if and only if `allowed == true` |
@@ -43,7 +51,7 @@ This crate closes those gaps across four independent verification layers:
 | `Gcra.gcra_window_rate_bound_unordered` | `propext, Quot.sound, Classical.choice` | `accepted * T <= (hi - lo) + tau` for arbitrary unordered concurrent CAS linearizations |
 | `Gcra.gcra_window_rate_bound_tight` / `gcra_window_rate_bound` | `propext, Quot.sound, Classical.choice` | `accepted * T <= (t_last - t_first) + tau` over any monotone `UInt64` trace |
 
-All `16` exported theorems (`32` theorem/pin targets) are pinned verbatim in `VerifiedRingbuf/SpecPin.lean` so weakening any statement fails the kernel build.
+All `24` exported theorems (`48` theorem/pin targets) are pinned verbatim in `VerifiedRingbuf/SpecPin.lean` so weakening any statement fails the kernel build.
 
 ## Measured Benchmarks (AMD Ryzen 7 9700X, CPU-Only)
 
@@ -76,6 +84,17 @@ let rg = rx.read_grant(3);
 let (first, second) = rg.slices();
 assert_eq!(first.len() + second.len(), 3);
 rg.release(3);
+
+// Non-destructive peek/peek_slice, race-free discard, and refresh-sampled telemetry.
+assert_eq!(tx.push_slice(&[1, 2, 3]), 3);
+assert_eq!(rx.peek(), Some(&1));
+let mut peeked = [0u64; 2];
+assert_eq!(rx.peek_slice(&mut peeked), 2);
+assert_eq!(rx.discard(3), 3);
+assert_eq!(
+    tx.metrics().pushed_total,
+    rx.metrics().popped_total + rx.metrics().discarded_total + rx.readable_len() as u64
+);
 
 // 100% safe (#[forbid(unsafe_code)]) nanosecond GCRA rate limiter (burst 4 at 100 ns interval).
 let cfg = GcraConfig::from_burst(NonZeroU64::new(100).unwrap(), NonZeroU64::new(4).unwrap());

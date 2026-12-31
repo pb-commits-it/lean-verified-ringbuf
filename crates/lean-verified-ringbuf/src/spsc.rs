@@ -31,6 +31,59 @@ impl<T> DerefMut for CachePadded<T> {
     }
 }
 
+/// Local non-atomic producer telemetry stored on [`Producer`] / [`OwnedProducer`]
+/// (zero extra atomics, zero fast-path watermark branches).
+///
+/// # Watermark Semantics
+/// `high_watermark` records the largest occupancy (`<= CAP`) observed across producer
+/// `Acquire` cache-refresh slow paths (`try_push`, `push_slice`, and `write_grant` when
+/// cached free space is insufficient, plus [`Producer::available_slots`] and
+/// [`Producer::is_full`]).
+///
+/// Each refresh sample is an upper bound on true occupancy at its refresh instant
+/// (`true_len <= sampled_occ <= CAP`, proved by
+/// `VerifiedRingbuf.Spsc.spsc_producer_refreshed_watermark_sound`). It is **not** the
+/// exact global peak, and on lightly loaded rings refresh samples are sparse. Call
+/// [`Producer::reset_watermark`] to start a new monotonically non-decreasing epoch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProducerMetrics {
+    /// Maximum occupancy (`<= CAP`) observed across producer Acquire cache refreshes in the
+    /// current reset-free epoch.
+    pub high_watermark: usize,
+    /// Total number of elements successfully published by this producer.
+    pub pushed_total: u64,
+    /// Number of full-ring push rejections (`try_push` returning `Err` or non-empty
+    /// `push_slice` returning `0`).
+    pub full_rejections: u64,
+}
+
+/// Local non-atomic consumer telemetry stored on [`Consumer`] / [`OwnedConsumer`]
+/// (zero extra atomics, zero fast-path watermark branches).
+///
+/// # Watermark Semantics
+/// `high_watermark` records the largest queue depth observed across consumer `Acquire`
+/// cache-refresh slow paths (`try_pop`, `pop_slice`, `peek`, `peek_with`, `peek_slice`,
+/// `discard`, and `read_grant` when cached depth is insufficient, plus
+/// [`Consumer::readable_len`] and [`Consumer::is_empty`]).
+///
+/// Across any concurrent interleaving within a reset-free epoch,
+/// `0 <= consumer.high_watermark <= true_high_watermark <= CAP` (exact lower bound on the
+/// true peak occupancy, proved by `VerifiedRingbuf.Spsc.spsc_consumer_watermark_lower_bound`).
+/// Call [`Consumer::reset_watermark`] to start a new monotonically non-decreasing epoch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConsumerMetrics {
+    /// Maximum queue depth (`<= true_high_watermark <= CAP`) observed across consumer Acquire
+    /// cache refreshes in the current reset-free epoch.
+    pub high_watermark: usize,
+    /// Total number of elements consumed via `try_pop`, `pop_slice`, and `ReadGrant::release`.
+    pub popped_total: u64,
+    /// Total number of elements dropped in place via `discard`.
+    pub discarded_total: u64,
+    /// Number of empty-ring pop polls (`try_pop` returning `None` or non-empty `pop_slice`
+    /// returning `0`).
+    pub empty_polls: u64,
+}
+
 /// Decomposes `count` contiguous logical elements starting at `idx` in a power-of-two ring of
 /// capacity `CAP` into `(start, seg1, seg2)` matching `VerifiedRingbuf.Spsc.twoSegSplit`.
 #[inline(always)]
@@ -248,15 +301,20 @@ impl<T, const CAP: usize> RingStorage<T, CAP> {
         }
     }
 
-    /// Drops `n` confirmed live elements starting at `*cached_head` and publishes the new `head`
-    /// with `Ordering::Release` strictly AFTER every element's `T::drop` finishes (both on normal
-    /// exit and on panic unwind).
+    /// Drops `n` confirmed live elements starting at `*cached_head`, updates `counter` by the exact
+    /// number of released slots, and publishes the new `head` with `Ordering::Release` strictly
+    /// AFTER every element's `T::drop` finishes (both on normal exit and on panic unwind).
     ///
     /// # Safety
     /// Caller must ensure `n <= available` observed via `Acquire` on `tail` and hold exclusive
     /// consumer ownership.
     #[inline]
-    pub(crate) unsafe fn discard_confirmed_raw(&self, cached_head: &mut Index, n: usize) {
+    pub(crate) unsafe fn discard_confirmed_raw(
+        &self,
+        cached_head: &mut Index,
+        counter: &mut u64,
+        n: usize,
+    ) {
         if n == 0 {
             return;
         }
@@ -265,17 +323,21 @@ impl<T, const CAP: usize> RingStorage<T, CAP> {
             let next_head = head.wrapping_add(n as Index);
             *cached_head = next_head;
             self.head.0.store(next_head, Ordering::Release);
+            *counter = counter.wrapping_add(n as u64);
             return;
         }
 
         struct DiscardGuard<'a, T, const CAP: usize> {
             storage: &'a RingStorage<T, CAP>,
             cached_head: &'a mut Index,
+            counter: &'a mut u64,
+            dropped: u64,
             next_head: Index,
         }
 
         impl<T, const CAP: usize> Drop for DiscardGuard<'_, T, CAP> {
             fn drop(&mut self) {
+                *self.counter = self.counter.wrapping_add(self.dropped);
                 *self.cached_head = self.next_head;
                 self.storage.head.0.store(self.next_head, Ordering::Release);
             }
@@ -284,11 +346,14 @@ impl<T, const CAP: usize> RingStorage<T, CAP> {
         let mut guard = DiscardGuard {
             storage: self,
             cached_head,
+            counter,
+            dropped: 0,
             next_head: head,
         };
         for _ in 0..n {
             let idx = (guard.next_head & Self::MASK) as usize;
             guard.next_head = guard.next_head.wrapping_add(1);
+            guard.dropped = guard.dropped.wrapping_add(1);
             // SAFETY: Slot `idx` is live in `[head, head + n)` and `self.head` remains
             // unpublished until `DiscardGuard::drop` runs strictly after `assume_init_drop()`
             // completes or unwinds, so no concurrent producer can reuse `idx` during `T::drop`.
@@ -303,14 +368,29 @@ impl<T, const CAP: usize> RingStorage<T, CAP> {
         &self,
         cached_head: &mut Index,
         cached_tail: &mut Index,
+        metrics: &mut ProducerMetrics,
         value: T,
     ) -> Result<(), T> {
         let tail = *cached_tail;
         if tail.wrapping_sub(*cached_head) == CAP as Index {
             *cached_head = self.head.0.load(Ordering::Acquire);
             if tail.wrapping_sub(*cached_head) == CAP as Index {
+                metrics.high_watermark = metrics.high_watermark.max(CAP);
+                metrics.full_rejections = metrics.full_rejections.wrapping_add(1);
                 return Err(value);
             }
+            let idx = (tail & Self::MASK) as usize;
+            // SAFETY: `tail.wrapping_sub(*cached_head) < CAP` after Acquire load of `head`.
+            // Discharged by `spsc_producer_slot_disjoint` / `spsc_producer_slot_disjoint_u32`.
+            self.slots.with_slot_mut(idx, |ptr| unsafe {
+                (*ptr).write(value);
+            });
+            let next_tail = tail.wrapping_add(1);
+            self.publish_tail_raw(cached_tail, next_tail);
+            let occ = next_tail.wrapping_sub(*cached_head) as usize;
+            metrics.high_watermark = metrics.high_watermark.max(occ);
+            metrics.pushed_total = metrics.pushed_total.wrapping_add(1);
+            return Ok(());
         }
         let idx = (tail & Self::MASK) as usize;
         // SAFETY: `tail.wrapping_sub(*cached_head) < CAP` and `*cached_head` was observed via
@@ -321,6 +401,7 @@ impl<T, const CAP: usize> RingStorage<T, CAP> {
             (*ptr).write(value);
         });
         self.publish_tail_raw(cached_tail, tail.wrapping_add(1));
+        metrics.pushed_total = metrics.pushed_total.wrapping_add(1);
         Ok(())
     }
 
@@ -329,6 +410,7 @@ impl<T, const CAP: usize> RingStorage<T, CAP> {
         &self,
         cached_head: &mut Index,
         cached_tail: &mut Index,
+        metrics: &mut ProducerMetrics,
         src: &[T],
     ) -> usize
     where
@@ -339,19 +421,28 @@ impl<T, const CAP: usize> RingStorage<T, CAP> {
         }
         let tail = *cached_tail;
         let mut free = CAP - (tail.wrapping_sub(*cached_head) as usize);
-        if free < src.len() {
+        let refreshed = free < src.len();
+        if refreshed {
             *cached_head = self.head.0.load(Ordering::Acquire);
             free = CAP - (tail.wrapping_sub(*cached_head) as usize);
         }
         let n = src.len().min(free);
         if n == 0 {
+            metrics.high_watermark = metrics.high_watermark.max(CAP);
+            metrics.full_rejections = metrics.full_rejections.wrapping_add(1);
             return 0;
         }
         // SAFETY: `n <= free`, so `len + n <= CAP`. Discharged by `spsc_two_segment_bounds`,
         // `spsc_two_segment_index_bijection`, `spsc_two_segment_disjoint_from_live`, and
         // `spsc_two_segment_push_pop_equiv`.
         unsafe { self.copy_into_slots_raw(tail, &src[..n]) };
-        self.publish_tail_raw(cached_tail, tail.wrapping_add(n as Index));
+        let next_tail = tail.wrapping_add(n as Index);
+        self.publish_tail_raw(cached_tail, next_tail);
+        metrics.pushed_total = metrics.pushed_total.wrapping_add(n as u64);
+        if refreshed {
+            let occ = next_tail.wrapping_sub(*cached_head) as usize;
+            metrics.high_watermark = metrics.high_watermark.max(occ);
+        }
         n
     }
 
@@ -361,6 +452,7 @@ impl<T, const CAP: usize> RingStorage<T, CAP> {
         &'a self,
         cached_head: &mut Index,
         cached_tail: &'a mut Index,
+        metrics: &'a mut ProducerMetrics,
         max_len: usize,
     ) -> WriteGrant<'a, T, CAP> {
         let tail = *cached_tail;
@@ -368,19 +460,28 @@ impl<T, const CAP: usize> RingStorage<T, CAP> {
             return WriteGrant {
                 storage: self,
                 cached_tail,
+                metrics,
+                refreshed_head: None,
                 start_tail: tail,
                 len: 0,
                 _not_sync: PhantomData,
             };
         }
         let mut free = CAP - (tail.wrapping_sub(*cached_head) as usize);
-        if free < max_len {
-            *cached_head = self.head.0.load(Ordering::Acquire);
-            free = CAP - (tail.wrapping_sub(*cached_head) as usize);
-        }
+        let refreshed_head = if free < max_len {
+            let ch = self.head.0.load(Ordering::Acquire);
+            *cached_head = ch;
+            free = CAP - (tail.wrapping_sub(ch) as usize);
+            metrics.high_watermark = metrics.high_watermark.max(CAP - free);
+            Some(ch)
+        } else {
+            None
+        };
         WriteGrant {
             storage: self,
             cached_tail,
+            metrics,
+            refreshed_head,
             start_tail: tail,
             len: max_len.min(free),
             _not_sync: PhantomData,
@@ -388,9 +489,16 @@ impl<T, const CAP: usize> RingStorage<T, CAP> {
     }
 
     #[inline(always)]
-    pub(crate) fn available_slots_raw(&self, cached_head: &mut Index, cached_tail: Index) -> usize {
+    pub(crate) fn available_slots_raw(
+        &self,
+        cached_head: &mut Index,
+        cached_tail: Index,
+        metrics: &mut ProducerMetrics,
+    ) -> usize {
         *cached_head = self.head.0.load(Ordering::Acquire);
-        CAP - (cached_tail.wrapping_sub(*cached_head) as usize)
+        let occ = cached_tail.wrapping_sub(*cached_head) as usize;
+        metrics.high_watermark = metrics.high_watermark.max(occ);
+        CAP - occ
     }
 
     #[inline(always)]
@@ -398,11 +506,15 @@ impl<T, const CAP: usize> RingStorage<T, CAP> {
         &self,
         cached_head: &mut Index,
         cached_tail: &mut Index,
+        metrics: &mut ConsumerMetrics,
     ) -> Option<T> {
         let head = *cached_head;
         if *cached_tail == head {
             *cached_tail = self.tail.0.load(Ordering::Acquire);
-            if *cached_tail == head {
+            let avail = cached_tail.wrapping_sub(head) as usize;
+            metrics.high_watermark = metrics.high_watermark.max(avail);
+            if avail == 0 {
+                metrics.empty_polls = metrics.empty_polls.wrapping_add(1);
                 return None;
             }
         }
@@ -416,6 +528,7 @@ impl<T, const CAP: usize> RingStorage<T, CAP> {
         let next_head = head.wrapping_add(1);
         *cached_head = next_head;
         self.head.0.store(next_head, Ordering::Release);
+        metrics.popped_total = metrics.popped_total.wrapping_add(1);
         Some(value)
     }
 
@@ -424,6 +537,7 @@ impl<T, const CAP: usize> RingStorage<T, CAP> {
         &self,
         cached_head: &mut Index,
         cached_tail: &mut Index,
+        metrics: &mut ConsumerMetrics,
         dst: &mut [T],
     ) -> usize
     where
@@ -437,9 +551,11 @@ impl<T, const CAP: usize> RingStorage<T, CAP> {
         if avail < dst.len() {
             *cached_tail = self.tail.0.load(Ordering::Acquire);
             avail = cached_tail.wrapping_sub(head) as usize;
+            metrics.high_watermark = metrics.high_watermark.max(avail);
         }
         let n = dst.len().min(avail);
         if n == 0 {
+            metrics.empty_polls = metrics.empty_polls.wrapping_add(1);
             return 0;
         }
         // SAFETY: `n <= tail - head`, all `n` slots were published via producer's Release on `tail`.
@@ -449,47 +565,93 @@ impl<T, const CAP: usize> RingStorage<T, CAP> {
         let next_head = head.wrapping_add(n as Index);
         *cached_head = next_head;
         self.head.0.store(next_head, Ordering::Release);
+        metrics.popped_total = metrics.popped_total.wrapping_add(n as u64);
         n
     }
 
     #[cfg(not(loom))]
-    #[inline]
-    pub(crate) fn read_grant_raw<'a>(
+    #[inline(always)]
+    pub(crate) fn peek_raw<'a>(
         &'a self,
-        cached_head: &'a mut Index,
+        cached_head: Index,
         cached_tail: &mut Index,
-        max_len: usize,
-    ) -> ReadGrant<'a, T, CAP> {
-        let head = *cached_head;
-        if max_len == 0 {
-            return ReadGrant {
-                storage: self,
-                cached_head,
-                start_head: head,
-                len: 0,
-                _not_sync: PhantomData,
-            };
-        }
-        let mut avail = cached_tail.wrapping_sub(head) as usize;
-        if avail < max_len {
+        metrics: &mut ConsumerMetrics,
+    ) -> Option<&'a T> {
+        if *cached_tail == cached_head {
             *cached_tail = self.tail.0.load(Ordering::Acquire);
-            avail = cached_tail.wrapping_sub(head) as usize;
+            let avail = cached_tail.wrapping_sub(cached_head) as usize;
+            metrics.high_watermark = metrics.high_watermark.max(avail);
+            if avail == 0 {
+                return None;
+            }
         }
-        ReadGrant {
-            storage: self,
-            cached_head,
-            start_head: head,
-            len: max_len.min(avail),
-            _not_sync: PhantomData,
-        }
+        let idx = (cached_head & Self::MASK) as usize;
+        // SAFETY: `*cached_tail != cached_head` after Acquire on `tail`, so slot `idx` is
+        // initialized and disjoint from all producer writes until the consumer advances `head`
+        // (prevented by `&mut self` on the consumer for the returned reference's lifetime).
+        Some(unsafe { (*self.slots.as_ptr().add(idx)).assume_init_ref() })
     }
 
-    #[cfg(loom)]
+    #[inline(always)]
+    pub(crate) fn peek_with_raw<R>(
+        &self,
+        cached_head: Index,
+        cached_tail: &mut Index,
+        metrics: &mut ConsumerMetrics,
+        f: impl FnOnce(&T) -> R,
+    ) -> Option<R> {
+        if *cached_tail == cached_head {
+            *cached_tail = self.tail.0.load(Ordering::Acquire);
+            let avail = cached_tail.wrapping_sub(cached_head) as usize;
+            metrics.high_watermark = metrics.high_watermark.max(avail);
+            if avail == 0 {
+                return None;
+            }
+        }
+        let idx = (cached_head & Self::MASK) as usize;
+        // SAFETY: Slot `idx` is initialized and live until the consumer advances `head`.
+        Some(
+            self.slots
+                .with_slot(idx, |ptr| unsafe { f((*ptr).assume_init_ref()) }),
+        )
+    }
+
+    #[inline(always)]
+    pub(crate) fn peek_slice_raw(
+        &self,
+        cached_head: Index,
+        cached_tail: &mut Index,
+        metrics: &mut ConsumerMetrics,
+        dst: &mut [T],
+    ) -> usize
+    where
+        T: Copy,
+    {
+        if dst.is_empty() {
+            return 0;
+        }
+        let mut avail = cached_tail.wrapping_sub(cached_head) as usize;
+        if avail < dst.len() {
+            *cached_tail = self.tail.0.load(Ordering::Acquire);
+            avail = cached_tail.wrapping_sub(cached_head) as usize;
+            metrics.high_watermark = metrics.high_watermark.max(avail);
+        }
+        let n = dst.len().min(avail);
+        if n == 0 {
+            return 0;
+        }
+        // SAFETY: `n <= avail`, all `n` slots are live and initialized; `head` is not advanced.
+        // Discharged by `spsc_peek_preserves_ring_and_matches_prefix` and `spsc_two_segment_*`.
+        unsafe { self.copy_from_slots_raw(cached_head, &mut dst[..n]) };
+        n
+    }
+
     #[inline]
-    pub(crate) fn loom_discard_raw(
+    pub(crate) fn discard_raw(
         &self,
         cached_head: &mut Index,
         cached_tail: &mut Index,
+        metrics: &mut ConsumerMetrics,
         count: usize,
     ) -> usize {
         if count == 0 {
@@ -500,17 +662,64 @@ impl<T, const CAP: usize> RingStorage<T, CAP> {
         if avail < count {
             *cached_tail = self.tail.0.load(Ordering::Acquire);
             avail = cached_tail.wrapping_sub(head) as usize;
+            metrics.high_watermark = metrics.high_watermark.max(avail);
         }
         let n = count.min(avail);
-        // SAFETY: `n <= avail` observed after Acquire on `tail`.
-        unsafe { self.discard_confirmed_raw(cached_head, n) };
+        // SAFETY: `n <= avail` observed after Acquire on `tail`; `discard_confirmed_raw` drops
+        // every slot strictly before publishing `head` with Release (`spsc_discard_refines_drop`).
+        unsafe {
+            self.discard_confirmed_raw(cached_head, &mut metrics.discarded_total, n);
+        }
         n
     }
 
+    #[cfg(not(loom))]
+    #[inline]
+    pub(crate) fn read_grant_raw<'a>(
+        &'a self,
+        cached_head: &'a mut Index,
+        cached_tail: &mut Index,
+        metrics: &'a mut ConsumerMetrics,
+        max_len: usize,
+    ) -> ReadGrant<'a, T, CAP> {
+        let head = *cached_head;
+        if max_len == 0 {
+            return ReadGrant {
+                storage: self,
+                cached_head,
+                metrics,
+                start_head: head,
+                len: 0,
+                _not_sync: PhantomData,
+            };
+        }
+        let mut avail = cached_tail.wrapping_sub(head) as usize;
+        if avail < max_len {
+            *cached_tail = self.tail.0.load(Ordering::Acquire);
+            avail = cached_tail.wrapping_sub(head) as usize;
+            metrics.high_watermark = metrics.high_watermark.max(avail);
+        }
+        ReadGrant {
+            storage: self,
+            cached_head,
+            metrics,
+            start_head: head,
+            len: max_len.min(avail),
+            _not_sync: PhantomData,
+        }
+    }
+
     #[inline(always)]
-    pub(crate) fn readable_len_raw(&self, cached_head: Index, cached_tail: &mut Index) -> usize {
+    pub(crate) fn readable_len_raw(
+        &self,
+        cached_head: Index,
+        cached_tail: &mut Index,
+        metrics: &mut ConsumerMetrics,
+    ) -> usize {
         *cached_tail = self.tail.0.load(Ordering::Acquire);
-        cached_tail.wrapping_sub(cached_head) as usize
+        let avail = cached_tail.wrapping_sub(cached_head) as usize;
+        metrics.high_watermark = metrics.high_watermark.max(avail);
+        avail
     }
 
     pub(crate) fn release_half(&self) {
@@ -562,6 +771,8 @@ impl<T, const CAP: usize> Drop for RingStorage<T, CAP> {
 pub struct WriteGrant<'a, T, const CAP: usize> {
     storage: &'a RingStorage<T, CAP>,
     cached_tail: &'a mut Index,
+    metrics: &'a mut ProducerMetrics,
+    refreshed_head: Option<Index>,
     start_tail: Index,
     len: usize,
     _not_sync: PhantomData<Cell<()>>,
@@ -605,6 +816,17 @@ impl<T, const CAP: usize> WriteGrant<'_, T, CAP> {
         (first, second)
     }
 
+    #[inline(always)]
+    fn finish_publish(self, written: usize) {
+        let next_tail = self.start_tail.wrapping_add(written as Index);
+        self.storage.publish_tail_raw(self.cached_tail, next_tail);
+        self.metrics.pushed_total = self.metrics.pushed_total.wrapping_add(written as u64);
+        if let Some(rh) = self.refreshed_head {
+            let occ = next_tail.wrapping_sub(rh) as usize;
+            self.metrics.high_watermark = self.metrics.high_watermark.max(occ);
+        }
+    }
+
     /// Copies up to `self.len()` elements from `src` into the grant and commits them with `Release`.
     #[inline]
     pub fn commit_copy(self, src: &[T]) -> usize
@@ -617,8 +839,7 @@ impl<T, const CAP: usize> WriteGrant<'_, T, CAP> {
         }
         // SAFETY: `n <= self.len <= free`, discharged by `spsc_two_segment_disjoint_from_live`.
         unsafe { self.storage.copy_into_slots_raw(self.start_tail, &src[..n]) };
-        self.storage
-            .publish_tail_raw(self.cached_tail, self.start_tail.wrapping_add(n as Index));
+        self.finish_publish(n);
         n
     }
 
@@ -671,8 +892,7 @@ impl<T, const CAP: usize> WriteGrant<'_, T, CAP> {
         }
         guard.initialized = 0;
         drop(guard);
-        self.storage
-            .publish_tail_raw(self.cached_tail, self.start_tail.wrapping_add(n as Index));
+        self.finish_publish(n);
         n
     }
 
@@ -692,10 +912,7 @@ impl<T, const CAP: usize> WriteGrant<'_, T, CAP> {
             self.len
         );
         if written > 0 {
-            self.storage.publish_tail_raw(
-                self.cached_tail,
-                self.start_tail.wrapping_add(written as Index),
-            );
+            self.finish_publish(written);
         }
     }
 }
@@ -708,6 +925,7 @@ impl<T, const CAP: usize> WriteGrant<'_, T, CAP> {
 pub struct ReadGrant<'a, T, const CAP: usize> {
     storage: &'a RingStorage<T, CAP>,
     cached_head: &'a mut Index,
+    metrics: &'a mut ConsumerMetrics,
     start_head: Index,
     len: usize,
     _not_sync: PhantomData<Cell<()>>,
@@ -781,8 +999,11 @@ impl<T, const CAP: usize> ReadGrant<'_, T, CAP> {
         );
         // SAFETY: `consumed <= self.len <= avail` and consumer holds exclusive ownership.
         unsafe {
-            self.storage
-                .discard_confirmed_raw(self.cached_head, consumed);
+            self.storage.discard_confirmed_raw(
+                self.cached_head,
+                &mut self.metrics.popped_total,
+                consumed,
+            );
         }
     }
 }
@@ -809,6 +1030,7 @@ pub struct Producer<'a, T, const CAP: usize> {
     storage: &'a RingStorage<T, CAP>,
     cached_head: Index,
     cached_tail: Index,
+    metrics: ProducerMetrics,
     _not_sync: PhantomData<Cell<()>>,
 }
 
@@ -818,6 +1040,7 @@ impl<'a, T, const CAP: usize> Producer<'a, T, CAP> {
             storage,
             cached_head: head,
             cached_tail: tail,
+            metrics: ProducerMetrics::default(),
             _not_sync: PhantomData,
         }
     }
@@ -825,8 +1048,12 @@ impl<'a, T, const CAP: usize> Producer<'a, T, CAP> {
     /// Attempts to push one element into the ring. Returns `Err(value)` if full.
     #[inline]
     pub fn try_push(&mut self, value: T) -> Result<(), T> {
-        self.storage
-            .try_push_raw(&mut self.cached_head, &mut self.cached_tail, value)
+        self.storage.try_push_raw(
+            &mut self.cached_head,
+            &mut self.cached_tail,
+            &mut self.metrics,
+            value,
+        )
     }
 
     /// Copies as many elements as fit from `src` into the ring and returns the count written.
@@ -835,23 +1062,55 @@ impl<'a, T, const CAP: usize> Producer<'a, T, CAP> {
     where
         T: Copy,
     {
-        self.storage
-            .push_slice_raw(&mut self.cached_head, &mut self.cached_tail, src)
+        self.storage.push_slice_raw(
+            &mut self.cached_head,
+            &mut self.cached_tail,
+            &mut self.metrics,
+            src,
+        )
     }
 
     /// Reserves up to `max_len` free writable slots for zero-copy two-segment population.
     #[cfg(not(loom))]
     #[inline]
     pub fn write_grant(&mut self, max_len: usize) -> WriteGrant<'_, T, CAP> {
-        self.storage
-            .write_grant_raw(&mut self.cached_head, &mut self.cached_tail, max_len)
+        self.storage.write_grant_raw(
+            &mut self.cached_head,
+            &mut self.cached_tail,
+            &mut self.metrics,
+            max_len,
+        )
     }
 
     /// Refreshes the consumer index and returns the number of free slots.
     #[inline]
     pub fn available_slots(&mut self) -> usize {
         self.storage
-            .available_slots_raw(&mut self.cached_head, self.cached_tail)
+            .available_slots_raw(&mut self.cached_head, self.cached_tail, &mut self.metrics)
+    }
+
+    /// Refreshes the consumer index and returns `true` iff no free slots remain.
+    #[inline]
+    pub fn is_full(&mut self) -> bool {
+        self.available_slots() == 0
+    }
+
+    /// Returns the fixed capacity `CAP` of the ring buffer.
+    #[inline(always)]
+    pub const fn capacity(&self) -> usize {
+        CAP
+    }
+
+    /// Returns a snapshot of local non-atomic producer telemetry.
+    #[inline(always)]
+    pub const fn metrics(&self) -> ProducerMetrics {
+        self.metrics
+    }
+
+    /// Resets `metrics().high_watermark` to `0`, starting a new monotonically non-decreasing epoch.
+    #[inline(always)]
+    pub fn reset_watermark(&mut self) {
+        self.metrics.high_watermark = 0;
     }
 }
 
@@ -866,6 +1125,7 @@ pub struct Consumer<'a, T, const CAP: usize> {
     storage: &'a RingStorage<T, CAP>,
     cached_head: Index,
     cached_tail: Index,
+    metrics: ConsumerMetrics,
     _not_sync: PhantomData<Cell<()>>,
 }
 
@@ -875,6 +1135,7 @@ impl<'a, T, const CAP: usize> Consumer<'a, T, CAP> {
             storage,
             cached_head: head,
             cached_tail: tail,
+            metrics: ConsumerMetrics::default(),
             _not_sync: PhantomData,
         }
     }
@@ -882,8 +1143,11 @@ impl<'a, T, const CAP: usize> Consumer<'a, T, CAP> {
     /// Attempts to pop the oldest element from the ring. Returns `None` if empty.
     #[inline]
     pub fn try_pop(&mut self) -> Option<T> {
-        self.storage
-            .try_pop_raw(&mut self.cached_head, &mut self.cached_tail)
+        self.storage.try_pop_raw(
+            &mut self.cached_head,
+            &mut self.cached_tail,
+            &mut self.metrics,
+        )
     }
 
     /// Copies as many readable elements as fit into `dst` and returns the count read.
@@ -892,23 +1156,102 @@ impl<'a, T, const CAP: usize> Consumer<'a, T, CAP> {
     where
         T: Copy,
     {
+        self.storage.pop_slice_raw(
+            &mut self.cached_head,
+            &mut self.cached_tail,
+            &mut self.metrics,
+            dst,
+        )
+    }
+
+    /// Returns a shared reference to the oldest queued element without advancing `head`.
+    #[cfg(not(loom))]
+    #[inline]
+    pub fn peek(&mut self) -> Option<&T> {
         self.storage
-            .pop_slice_raw(&mut self.cached_head, &mut self.cached_tail, dst)
+            .peek_raw(self.cached_head, &mut self.cached_tail, &mut self.metrics)
+    }
+
+    /// Inspects the oldest queued element via closure `f` without advancing `head`.
+    #[inline]
+    pub fn peek_with<R>(&mut self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        self.storage.peek_with_raw(
+            self.cached_head,
+            &mut self.cached_tail,
+            &mut self.metrics,
+            f,
+        )
+    }
+
+    /// Copies up to `dst.len()` oldest elements into `dst` without advancing `head`.
+    #[inline]
+    pub fn peek_slice(&mut self, dst: &mut [T]) -> usize
+    where
+        T: Copy,
+    {
+        self.storage.peek_slice_raw(
+            self.cached_head,
+            &mut self.cached_tail,
+            &mut self.metrics,
+            dst,
+        )
+    }
+
+    /// Drops up to `count` oldest elements in FIFO order and returns the number discarded.
+    ///
+    /// Runs in `O(1)` when `!core::mem::needs_drop::<T>()`, and drops every element strictly
+    /// before publishing `head` with `Ordering::Release` when `T` needs drop.
+    #[inline]
+    pub fn discard(&mut self, count: usize) -> usize {
+        self.storage.discard_raw(
+            &mut self.cached_head,
+            &mut self.cached_tail,
+            &mut self.metrics,
+            count,
+        )
     }
 
     /// Reserves up to `max_len` readable slots for zero-copy two-segment inspection and release.
     #[cfg(not(loom))]
     #[inline]
     pub fn read_grant(&mut self, max_len: usize) -> ReadGrant<'_, T, CAP> {
-        self.storage
-            .read_grant_raw(&mut self.cached_head, &mut self.cached_tail, max_len)
+        self.storage.read_grant_raw(
+            &mut self.cached_head,
+            &mut self.cached_tail,
+            &mut self.metrics,
+            max_len,
+        )
     }
 
     /// Refreshes the producer index and returns the number of queued elements.
     #[inline]
     pub fn readable_len(&mut self) -> usize {
         self.storage
-            .readable_len_raw(self.cached_head, &mut self.cached_tail)
+            .readable_len_raw(self.cached_head, &mut self.cached_tail, &mut self.metrics)
+    }
+
+    /// Refreshes the producer index and returns `true` iff no queued elements remain.
+    #[inline]
+    pub fn is_empty(&mut self) -> bool {
+        self.readable_len() == 0
+    }
+
+    /// Returns the fixed capacity `CAP` of the ring buffer.
+    #[inline(always)]
+    pub const fn capacity(&self) -> usize {
+        CAP
+    }
+
+    /// Returns a snapshot of local non-atomic consumer telemetry.
+    #[inline(always)]
+    pub const fn metrics(&self) -> ConsumerMetrics {
+        self.metrics
+    }
+
+    /// Resets `metrics().high_watermark` to `0`, starting a new monotonically non-decreasing epoch.
+    #[inline(always)]
+    pub fn reset_watermark(&mut self) {
+        self.metrics.high_watermark = 0;
     }
 }
 
