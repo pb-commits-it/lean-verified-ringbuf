@@ -2,7 +2,8 @@ use std::num::NonZeroU64;
 use std::sync::{Mutex, OnceLock};
 
 use lean_verified_ringbuf::{
-    gcra_decide_pure, AtomicGcra, GcraConfig, RingStorage, RingStorageU32,
+    gcra_decide_pure, gcra_remaining_cells_pure, AtomicGcra, GcraConfig, RingStorage,
+    RingStorageU32,
 };
 use proptest::prelude::*;
 use spec_diff_runner::{
@@ -490,6 +491,38 @@ fn verify_gcra_trace(t: u64, tau: u64, init_tat: u64, steps: &[(u64, u64)]) {
     for (idx, (&(now, cost), exp)) in steps.iter().zip(resp.results.iter()).enumerate() {
         let nz_cost = NonZeroU64::new(cost).unwrap();
         let prev_tat = pure_tat;
+        let rem_pure = gcra_remaining_cells_pure(cfg, prev_tat, now);
+        let rem_atomic = atomic.remaining_cells(now);
+        assert_eq!(
+            rem_pure, rem_atomic,
+            "pure vs atomic remaining_cells mismatch at step {idx}"
+        );
+        assert_eq!(
+            rem_pure.to_string(),
+            exp.remaining,
+            "remaining_cells mismatch vs Lean oracle at step {idx}"
+        );
+        if rem_pure > 0 {
+            let d_exact = gcra_decide_pure(cfg, prev_tat, now, NonZeroU64::new(rem_pure).unwrap());
+            assert!(
+                d_exact.allowed,
+                "remaining_cells={rem_pure} must be admitted at step {idx}"
+            );
+            if let Some(over) = rem_pure.checked_add(1).and_then(NonZeroU64::new) {
+                let d_over = gcra_decide_pure(cfg, prev_tat, now, over);
+                assert!(
+                    !d_over.allowed,
+                    "remaining_cells+1={over} must be rejected at step {idx}"
+                );
+            }
+        } else {
+            let d_one = gcra_decide_pure(cfg, prev_tat, now, NonZeroU64::new(1).unwrap());
+            assert!(
+                !d_one.allowed,
+                "remaining_cells=0 must reject cost=1 at step {idx}"
+            );
+        }
+
         let d_pure = gcra_decide_pure(cfg, prev_tat, now, nz_cost);
         pure_tat = d_pure.tat_ns;
         let d_atomic = atomic.check_and_update(now, nz_cost);

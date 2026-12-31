@@ -313,13 +313,16 @@ private def runGcraTrace (obj : Json) : Except String Json := do
   for stJ in stepsArr do
     let now ← parseU64Str (← stJ.getObjVal? "now")
     let cost ← parseU64Str (← stJ.getObjVal? "cost")
-    let (allowed, nextTat) := gcraStep t tau tat now cost
-    let retry := gcraRetryAfter t tau tat now cost
+    let prevTat := tat
+    let remaining := gcraRemainingCells t tau prevTat now
+    let (allowed, nextTat) := gcraStep t tau prevTat now cost
+    let retry := gcraRetryAfter t tau prevTat now cost
     tat := nextTat
     results := results.push (Json.mkObj [
       ("allowed", Json.bool allowed),
       ("tat", u64Json nextTat),
-      ("retry", u64Json retry)
+      ("retry", u64Json retry),
+      ("remaining", u64Json remaining)
     ])
   return Json.mkObj [("ok", Json.bool true), ("results", Json.arr results)]
 

@@ -281,4 +281,17 @@ theorem pin_spsc_u64_to_u32_projection_equiv :
       projExtRing (runSpscExtFrom k initIdx ops) = runSpscExt32From k initIdx.toUInt32 ops :=
   @spsc_u64_to_u32_projection_equiv
 
+theorem pin_gcra_weighted_window_rate_bound_unordered :
+    ∀ (t tau lo hi : UInt64) (_hle : lo ≤ hi)
+      (events : List (UInt64 × UInt64))
+      (_hbounds : ∀ ev ∈ events, lo ≤ ev.1 ∧ ev.1 ≤ hi),
+      countWeightedAccepted t tau events * t.toNat ≤ (hi - lo).toNat + tau.toNat :=
+  @gcra_weighted_window_rate_bound_unordered
+
+theorem pin_gcra_remaining_cells_exact :
+    ∀ (t tau tat now cost : UInt64)
+      (_ht : 0 < t.toNat) (_hcost : 0 < cost.toNat),
+      (gcraStep t tau tat now cost).1 = true ↔ cost ≤ gcraRemainingCells t tau tat now :=
+  @gcra_remaining_cells_exact
+
 end VerifiedRingbuf.SpecPin

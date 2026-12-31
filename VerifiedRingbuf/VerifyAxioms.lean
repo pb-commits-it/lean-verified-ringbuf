@@ -52,6 +52,8 @@ private def defaultTargets : List Name :=
   , ``VerifiedRingbuf.Gcra.gcra_window_rate_bound_unordered
   , ``VerifiedRingbuf.Gcra.gcra_window_rate_bound_tight
   , ``VerifiedRingbuf.Gcra.gcra_window_rate_bound
+  , ``VerifiedRingbuf.Gcra.gcra_weighted_window_rate_bound_unordered
+  , ``VerifiedRingbuf.Gcra.gcra_remaining_cells_exact
   , ``VerifiedRingbuf.SpecPin.pin_spsc_producer_slot_disjoint
   , ``VerifiedRingbuf.SpecPin.pin_spsc_producer_batch_disjoint
   , ``VerifiedRingbuf.SpecPin.pin_spsc_producer_slot_disjoint_u32
@@ -82,6 +84,8 @@ private def defaultTargets : List Name :=
   , ``VerifiedRingbuf.SpecPin.pin_gcra_window_rate_bound_unordered
   , ``VerifiedRingbuf.SpecPin.pin_gcra_window_rate_bound_tight
   , ``VerifiedRingbuf.SpecPin.pin_gcra_window_rate_bound
+  , ``VerifiedRingbuf.SpecPin.pin_gcra_weighted_window_rate_bound_unordered
+  , ``VerifiedRingbuf.SpecPin.pin_gcra_remaining_cells_exact
   ]
 
 private def verifiedModules : List Name :=

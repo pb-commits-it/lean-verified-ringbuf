@@ -461,3 +461,62 @@ fn loom_u32_wraparound_push_pop_discard_and_drop() {
         assert_eq!(drops.load(Ordering::Acquire), 3);
     });
 }
+
+#[test]
+fn loom_gcra_concurrent_weighted_cost_and_remaining_cells() {
+    loom::model(|| {
+        // T = 100 ns, burst = 3 (tau = 300 ns) at constant timestamp t = 1_000.
+        // Thread 1 submits cost = 2 + cost = 1; Thread 2 submits cost = 2 + cost = 1.
+        // Across all CAS interleavings: total admitted weighted cost <= 3, TAT monotone,
+        // and final remaining_cells(1_000) == 0, remaining_cells(1_100) == 1.
+        let cfg =
+            GcraConfig::from_burst(NonZeroU64::new(100).unwrap(), NonZeroU64::new(3).unwrap());
+        let limiter = Arc::new(AtomicGcra::new(cfg));
+        let accepted_cost = Arc::new(AtomicUsize::new(0));
+
+        let l1 = Arc::clone(&limiter);
+        let a1 = Arc::clone(&accepted_cost);
+        let t1 = thread::spawn(move || {
+            let mut prev_tat = 0u64;
+            let rem0 = l1.remaining_cells(1_000);
+            assert!(rem0 <= 3);
+            for c in [2u64, 1u64] {
+                let d = l1.check_and_update(1_000, NonZeroU64::new(c).unwrap());
+                assert!(d.tat_ns >= prev_tat);
+                prev_tat = d.tat_ns;
+                if d.allowed {
+                    a1.fetch_add(c as usize, Ordering::AcqRel);
+                }
+            }
+        });
+
+        let l2 = Arc::clone(&limiter);
+        let a2 = Arc::clone(&accepted_cost);
+        let t2 = thread::spawn(move || {
+            let mut prev_tat = 0u64;
+            let rem0 = l2.remaining_cells(1_000);
+            assert!(rem0 <= 3);
+            for c in [2u64, 1u64] {
+                let d = l2.check_and_update(1_000, NonZeroU64::new(c).unwrap());
+                assert!(d.tat_ns >= prev_tat);
+                prev_tat = d.tat_ns;
+                if d.allowed {
+                    a2.fetch_add(c as usize, Ordering::AcqRel);
+                }
+            }
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let total_cost = accepted_cost.load(Ordering::Acquire) as u64;
+        assert!(
+            total_cost * 100 <= cfg.delay_variation_tolerance_ns,
+            "weighted burst bound violated: total_cost={total_cost}"
+        );
+        assert_eq!(total_cost, 3);
+        assert_eq!(limiter.tat_ns(), 1_300);
+        assert_eq!(limiter.remaining_cells(1_000), 0);
+        assert_eq!(limiter.remaining_cells(1_100), 1);
+    });
+}

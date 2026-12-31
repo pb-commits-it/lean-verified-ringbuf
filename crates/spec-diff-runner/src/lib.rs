@@ -161,6 +161,7 @@ pub struct WireGcraStepResp {
     pub allowed: bool,
     pub tat: String,
     pub retry: String,
+    pub remaining: String,
 }
 
 /// GCRA trace response returned by `spec-oracle`.

@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use lean_verified_ringbuf::{gcra_decide_pure, AtomicGcra, GcraConfig};
+use lean_verified_ringbuf::{gcra_decide_pure, gcra_remaining_cells_pure, AtomicGcra, GcraConfig};
 
 fn nz(v: u64) -> NonZeroU64 {
     NonZeroU64::new(v).expect("non-zero")
@@ -171,4 +171,98 @@ fn gcra_cost_exceeds_burst_returns_u64_max_no_livelock() {
     let d_retry = gcra_decide_pure(cfg, 1_300, 1_000 + d_rej.retry_after_ns, nz(2));
     assert!(d_retry.allowed);
     assert_eq!(d_retry.retry_after_ns, 0);
+}
+
+#[test]
+fn gcra_remaining_cells_const_horizon_and_tau_lt_t() {
+    // Compile-time const evaluation
+    const CFG: GcraConfig =
+        GcraConfig::from_burst(NonZeroU64::new(50).unwrap(), NonZeroU64::new(4).unwrap());
+    const REM0: u64 = gcra_remaining_cells_pure(CFG, 0, 1_000);
+    const REM_MID: u64 = gcra_remaining_cells_pure(CFG, 1_125, 1_000);
+    const {
+        assert!(REM0 == 4);
+        assert!(REM_MID == 1);
+    }
+    assert_eq!(REM0, 4);
+    assert_eq!(REM_MID, 1);
+
+    // tau < T must yield 0 remaining cells at every timestamp.
+    let cfg_small_tau = GcraConfig {
+        emission_interval_ns: nz(100),
+        delay_variation_tolerance_ns: 99,
+    };
+    assert_eq!(gcra_remaining_cells_pure(cfg_small_tau, 0, 0), 0);
+    assert_eq!(gcra_remaining_cells_pure(cfg_small_tau, 0, 10_000), 0);
+    assert!(!gcra_decide_pure(cfg_small_tau, 0, 10_000, nz(1)).allowed);
+
+    // Near u64::MAX horizon: bounded by (u64::MAX - max(tat, now)) / T.
+    let cfg_horizon = GcraConfig {
+        emission_interval_ns: nz(10),
+        delay_variation_tolerance_ns: 1_000,
+    };
+    let rem_near_max = gcra_remaining_cells_pure(cfg_horizon, 0, u64::MAX - 25);
+    assert_eq!(rem_near_max, 2);
+    assert!(gcra_decide_pure(cfg_horizon, 0, u64::MAX - 25, nz(2)).allowed);
+    assert!(!gcra_decide_pure(cfg_horizon, 0, u64::MAX - 25, nz(3)).allowed);
+    assert_eq!(
+        gcra_remaining_cells_pure(cfg_horizon, u64::MAX, u64::MAX),
+        0
+    );
+
+    // AtomicGcra::remaining_cells tracks non-mutating headroom accurately.
+    let limiter = AtomicGcra::new(CFG);
+    assert_eq!(limiter.remaining_cells(1_000), 4);
+    assert_eq!(limiter.tat_ns(), 0);
+    assert!(limiter.check_and_update(1_000, nz(2)).allowed);
+    assert_eq!(limiter.remaining_cells(1_000), 2);
+    assert_eq!(limiter.remaining_cells(1_050), 3);
+    assert_eq!(limiter.tat_ns(), 1_100);
+}
+
+#[test]
+fn gcra_weighted_concurrent_cas_enforces_weighted_window_rate_bound() {
+    let t_ns = 40u64;
+    let burst = 12u64;
+    let cfg = GcraConfig::from_burst(nz(t_ns), nz(burst));
+    let limiter = Arc::new(AtomicGcra::new(cfg));
+    let accepted_weight = Arc::new(AtomicU64::new(0));
+
+    let threads = 4u64;
+    let steps_per_thread = 64u64;
+    let mut handles = Vec::new();
+    for tid in 0..threads {
+        let lim = Arc::clone(&limiter);
+        let acc = Arc::clone(&accepted_weight);
+        handles.push(thread::spawn(move || {
+            let mut prev_tat = 0u64;
+            for step in 0..steps_per_thread {
+                let now = 20_000 + step * 30;
+                let _ = lim.remaining_cells(now);
+                let cost = ((step + tid) % 4) + 1;
+                let d = lim.check_and_update(now, nz(cost));
+                assert!(
+                    d.tat_ns >= prev_tat,
+                    "TAT must be monotonically non-decreasing"
+                );
+                prev_tat = d.tat_ns;
+                if d.allowed {
+                    acc.fetch_add(cost, Ordering::Relaxed);
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let total_weight = accepted_weight.load(Ordering::Relaxed);
+    let window_span = (steps_per_thread - 1) * 30;
+    // Matches VerifiedRingbuf.Gcra.gcra_weighted_window_rate_bound_unordered:
+    assert!(
+        total_weight * t_ns <= window_span + cfg.delay_variation_tolerance_ns,
+        "weighted window rate bound violated: weight={total_weight}, span={window_span}, tau={}",
+        cfg.delay_variation_tolerance_ns
+    );
+    assert!(total_weight >= burst);
 }

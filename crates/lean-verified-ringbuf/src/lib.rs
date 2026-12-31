@@ -127,7 +127,7 @@ mod owned;
 
 #[cfg(any(loom, target_has_atomic = "64"))]
 pub use gcra::AtomicGcra;
-pub use gcra::{gcra_decide_pure, GcraConfig, GcraDecision};
+pub use gcra::{gcra_decide_pure, gcra_remaining_cells_pure, GcraConfig, GcraDecision};
 pub use spsc::{
     split_static, split_static_u32, CachePadded, Consumer, ConsumerCore, ConsumerMetrics,
     ConsumerU32, Producer, ProducerCore, ProducerMetrics, ProducerU32, RingStorage,

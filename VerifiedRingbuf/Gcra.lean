@@ -435,4 +435,229 @@ theorem gcra_window_rate_bound (t tau : UInt64) (ht : 0 < t.toNat) (events : Lis
     Nat.mul_le_mul_right t.toNat (Nat.sub_le accepted 1)
   exact Nat.le_trans hle htight
 
+/-- Fold weighted multi-cost GCRA steps over `(timestamp, cost)` pairs, returning
+    `(total_accepted_cost, final_tat)`. -/
+def runGcraWeightedEvents (t tau : UInt64) : UInt64 → List (UInt64 × UInt64) → Nat × UInt64
+  | tat, [] => (0, tat)
+  | tat, (now, cost) :: es =>
+    let (ok, tat') := gcraStep t tau tat now cost
+    let (restCost, tatFinal) := runGcraWeightedEvents t tau tat' es
+    (if ok then restCost + cost.toNat else restCost, tatFinal)
+
+/-- Total accepted weighted cell cost starting from initial `tat = 0`. -/
+def countWeightedAccepted (t tau : UInt64) (events : List (UInt64 × UInt64)) : Nat :=
+  (runGcraWeightedEvents t tau 0 events).1
+
+private theorem gcraStep_false_tat {t tau tat now cost : UInt64}
+    (h : (gcraStep t tau tat now cost).1 = false) :
+    (gcraStep t tau tat now cost).2 = tat := by
+  unfold gcraStep at h ⊢
+  cases hm : checkedMul64 t cost with
+  | none => rfl
+  | some inc =>
+    cases ha : checkedAdd64 (max tat now) inc with
+    | none => simp [hm, ha]
+    | some tat' =>
+      simp only [hm, ha] at h ⊢
+      by_cases hc : satSub64 tat' tau ≤ now
+      · simp [hc] at h
+      · simp [hc]
+
+private theorem runGcraWeighted_bound (t tau : UInt64) :
+    ∀ (events : List (UInt64 × UInt64)) (tat lo hi : UInt64),
+      (∀ ev ∈ events, lo ≤ ev.1 ∧ ev.1 ≤ hi) →
+      (let (accCost, tatFinal) := runGcraWeightedEvents t tau tat events
+       tat.toNat ≤ tatFinal.toNat ∧
+       (tatFinal = tat ∨ tatFinal.toNat ≤ hi.toNat + tau.toNat) ∧
+       (accCost = 0 ∨
+         (lo.toNat + accCost * t.toNat ≤ tatFinal.toNat ∧
+          tat.toNat + accCost * t.toNat ≤ tatFinal.toNat))) := by
+  intro events
+  induction events with
+  | nil =>
+    intro tat lo hi _
+    exact ⟨Nat.le_refl _, Or.inl rfl, Or.inl rfl⟩
+  | cons ev es ih =>
+    rcases ev with ⟨e, cost⟩
+    intro tat lo hi hbounds
+    have he := hbounds (e, cost) (List.mem_cons_self _ _)
+    have hes : ∀ x ∈ es, lo ≤ x.1 ∧ x.1 ≤ hi := fun x hx => hbounds x (List.mem_cons_of_mem _ hx)
+    simp only [runGcraWeightedEvents]
+    cases hstep : gcraStep t tau tat e cost with
+    | mk ok tat' =>
+      have hrest := ih tat' lo hi hes
+      cases hrun : runGcraWeightedEvents t tau tat' es with
+      | mk restCost tatFinal =>
+        rw [hrun] at hrest
+        simp only [hstep, hrun]
+        rcases hrest with ⟨htat'_le, hfin_hi, hrest_cost⟩
+        cases ok with
+        | false =>
+          have htat_eq : tat' = tat := by
+            have hf := gcraStep_false_tat (by rw [hstep])
+            rw [hstep] at hf
+            exact hf
+          subst htat_eq
+          simpa using And.intro htat'_le (And.intro hfin_hi hrest_cost)
+        | true =>
+          have hsafe := gcra_overflow_safe t tau tat e cost (by rw [hstep])
+          rw [hstep] at hsafe
+          dsimp only at hsafe
+          have hlo : lo.toNat ≤ e.toNat := he.1
+          have hhi : e.toNat ≤ hi.toNat := he.2
+          have hmul_comm : cost.toNat * t.toNat = t.toNat * cost.toNat := Nat.mul_comm _ _
+          have htat_le_tat' : tat.toNat ≤ tat'.toNat := by omega
+          have htat'_hi : tat'.toNat ≤ hi.toNat + tau.toNat := by omega
+          simp only [↓reduceIte]
+          refine ⟨Nat.le_trans htat_le_tat' htat'_le, ?_, ?_⟩
+          · rcases hfin_hi with rfl | hhi'
+            · exact Or.inr htat'_hi
+            · exact Or.inr hhi'
+          · rcases hrest_cost with rfl | ⟨_, htat_r⟩
+            · by_cases hc0 : cost.toNat = 0
+              · exact Or.inl (by omega)
+              · refine Or.inr ⟨?_, ?_⟩
+                · simp only [Nat.zero_add]; rw [hmul_comm]; omega
+                · simp only [Nat.zero_add]; rw [hmul_comm]; omega
+            · refine Or.inr ⟨?_, ?_⟩
+              · have hmul : (restCost + cost.toNat) * t.toNat =
+                    restCost * t.toNat + t.toNat * cost.toNat := by
+                  rw [Nat.add_mul, hmul_comm]
+                omega
+              · have hmul : (restCost + cost.toNat) * t.toNat =
+                    restCost * t.toNat + t.toNat * cost.toNat := by
+                  rw [Nat.add_mul, hmul_comm]
+                omega
+
+/-- Unordered weighted window rate bound: holds for any list of `(timestamp, cost)` requests
+    within `[lo, hi]` regardless of arrival order (directly discharges weighted multi-cost
+    concurrent CAS linearizations in `AtomicGcra`). -/
+theorem gcra_weighted_window_rate_bound_unordered (t tau lo hi : UInt64) (hle : lo ≤ hi)
+    (events : List (UInt64 × UInt64))
+    (hbounds : ∀ ev ∈ events, lo ≤ ev.1 ∧ ev.1 ≤ hi) :
+    countWeightedAccepted t tau events * t.toNat ≤ (hi - lo).toNat + tau.toNat := by
+  have hsub : (hi - lo).toNat = hi.toNat - lo.toNat := UInt64.toNat_sub_of_le hi lo hle
+  have hb := runGcraWeighted_bound t tau events 0 lo hi hbounds
+  cases hrun : runGcraWeightedEvents t tau 0 events with
+  | mk accCost tatFinal =>
+    rw [hrun] at hb
+    simp only [countWeightedAccepted, hrun]
+    rcases hb with ⟨_, hfin_hi, hcost_b⟩
+    rcases hcost_b with rfl | ⟨hlo_b, htat_b⟩
+    · simp
+    · rcases hfin_hi with rfl | hhi_b
+      · have h0 : (0 : UInt64).toNat = 0 := rfl
+        rw [h0] at htat_b
+        omega
+      · rw [hsub]
+        have hle_nat : lo.toNat ≤ hi.toNat := hle
+        omega
+
+/-- Exact maximum number of cells currently admittable at `now_ns` without mutating TAT,
+    matching Rust `gcra_remaining_cells_pure` bit-for-bit with zero `u128` and zero overflow. -/
+def gcraRemainingCells (t_ns tau_ns tat_ns now_ns : UInt64) : UInt64 :=
+  let base := max tat_ns now_ns
+  let debt := base - now_ns
+  if tau_ns < debt then
+    0
+  else
+    let burstBudget := tau_ns - debt
+    let horizonBudget := UInt64.ofNat u64MaxNat - base
+    let availNs := min burstBudget horizonBudget
+    availNs / t_ns
+
+private theorem min_u64_toNat (a b : UInt64) : (min a b).toNat = min a.toNat b.toNat := by
+  change (if a ≤ b then a else b).toNat = if a.toNat ≤ b.toNat then a.toNat else b.toNat
+  by_cases h : a ≤ b
+  · have h' : a.toNat ≤ b.toNat := h
+    simp [h, h']
+  · have h' : ¬ (a.toNat ≤ b.toNat) := h
+    simp [h, h']
+
+/-- Exactness of `gcraRemainingCells`: for every positive emission interval `t` (`0 < t.toNat`,
+    matching Rust `NonZeroU64`) and positive `cost` (`0 < cost.toNat`), a request is admitted
+    by `gcraStep` if and only if `cost ≤ gcraRemainingCells t tau tat now` across `0..=u64::MAX`. -/
+theorem gcra_remaining_cells_exact (t tau tat now cost : UInt64)
+    (ht : 0 < t.toNat) (hcost : 0 < cost.toNat) :
+    (gcraStep t tau tat now cost).1 = true ↔ cost ≤ gcraRemainingCells t tau tat now := by
+  have hmax_nat : (UInt64.ofNat u64MaxNat).toNat = UInt64.size - 1 := by decide
+  have hbase_nat : (max tat now).toNat = max tat.toNat now.toNat := max_u64_toNat tat now
+  have hnow_le_base : now ≤ max tat now := by
+    change now.toNat ≤ (max tat now).toNat; rw [hbase_nat]; exact Nat.le_max_right _ _
+  have hdebt_nat : (max tat now - now).toNat = (max tat now).toNat - now.toNat :=
+    UInt64.toNat_sub_of_le _ _ hnow_le_base
+  have hbase_le_max : max tat now ≤ UInt64.ofNat u64MaxNat := by
+    change (max tat now).toNat ≤ (UInt64.ofNat u64MaxNat).toNat
+    have hlt : (max tat now).toNat < UInt64.size := (max tat now).toBitVec.isLt
+    omega
+  have hhor_nat : (UInt64.ofNat u64MaxNat - max tat now).toNat =
+      (UInt64.size - 1) - (max tat now).toNat := by
+    rw [UInt64.toNat_sub_of_le _ _ hbase_le_max, hmax_nat]
+  constructor
+  · intro hall
+    have hsafe := gcra_overflow_safe t tau tat now cost hall
+    have htat'_lt : (gcraStep t tau tat now cost).2.toNat < UInt64.size :=
+      (gcraStep t tau tat now cost).2.toBitVec.isLt
+    have hdebt_le_tau : (max tat now - now).toNat ≤ tau.toNat := by omega
+    have hnotlt : ¬ (tau < max tat now - now) := by
+      change ¬ (tau.toNat < (max tat now - now).toNat); omega
+    unfold gcraRemainingCells
+    simp only [hnotlt, ↓reduceIte]
+    have hle_dt : max tat now - now ≤ tau := by
+      change (max tat now - now).toNat ≤ tau.toNat; exact hdebt_le_tau
+    have hburst_nat : (tau - (max tat now - now)).toNat =
+        tau.toNat - (max tat now - now).toNat := UInt64.toNat_sub_of_le _ _ hle_dt
+    have havail_nat : (min (tau - (max tat now - now)) (UInt64.ofNat u64MaxNat - max tat now)).toNat =
+        min (tau.toNat - (max tat now - now).toNat) ((UInt64.size - 1) - (max tat now).toNat) := by
+      rw [min_u64_toNat, hburst_nat, hhor_nat]
+    change cost.toNat ≤ (min (tau - (max tat now - now)) (UInt64.ofNat u64MaxNat - max tat now) / t).toNat
+    rw [UInt64.toNat_div, havail_nat]
+    rw [Nat.le_div_iff_mul_le ht]
+    have hcomm : cost.toNat * t.toNat = t.toNat * cost.toNat := Nat.mul_comm _ _
+    omega
+  · intro hle_rem
+    unfold gcraRemainingCells at hle_rem
+    by_cases hlt_debt : tau < max tat now - now
+    · simp only [hlt_debt, ↓reduceIte] at hle_rem
+      have h0 : cost.toNat ≤ (0 : UInt64).toNat := hle_rem
+      have hz : (0 : UInt64).toNat = 0 := rfl
+      omega
+    · simp only [hlt_debt, ↓reduceIte] at hle_rem
+      have hdebt_le_tau : (max tat now - now).toNat ≤ tau.toNat := by
+        have : ¬ (tau.toNat < (max tat now - now).toNat) := hlt_debt; omega
+      have hle_dt : max tat now - now ≤ tau := by
+        change (max tat now - now).toNat ≤ tau.toNat; exact hdebt_le_tau
+      have hburst_nat : (tau - (max tat now - now)).toNat =
+          tau.toNat - (max tat now - now).toNat := UInt64.toNat_sub_of_le _ _ hle_dt
+      have havail_nat : (min (tau - (max tat now - now)) (UInt64.ofNat u64MaxNat - max tat now)).toNat =
+          min (tau.toNat - (max tat now - now).toNat) ((UInt64.size - 1) - (max tat now).toNat) := by
+        rw [min_u64_toNat, hburst_nat, hhor_nat]
+      have hcost_div : cost.toNat ≤
+          min (tau.toNat - (max tat now - now).toNat) ((UInt64.size - 1) - (max tat now).toNat) / t.toNat := by
+        have h1 : cost.toNat ≤
+            (min (tau - (max tat now - now)) (UInt64.ofNat u64MaxNat - max tat now) / t).toNat := hle_rem
+        rwa [UInt64.toNat_div, havail_nat] at h1
+      have hmul_le : cost.toNat * t.toNat ≤
+          min (tau.toNat - (max tat now - now).toNat) ((UInt64.size - 1) - (max tat now).toNat) :=
+        (Nat.le_div_iff_mul_le ht).mp hcost_div
+      have hbase_lt : (max tat now).toNat < UInt64.size := (max tat now).toBitVec.isLt
+      have hcomm : t.toNat * cost.toNat = cost.toNat * t.toNat := Nat.mul_comm _ _
+      have hmul_lt : t.toNat * cost.toNat < UInt64.size := by omega
+      have hmul_some : checkedMul64 t cost = some (t * cost) := by
+        unfold checkedMul64; simp only [hmul_lt, ↓reduceIte]
+      have hinc_nat : (t * cost).toNat = t.toNat * cost.toNat := by
+        rw [UInt64.toNat_mul]; exact Nat.mod_eq_of_lt hmul_lt
+      have hadd_lt : (max tat now).toNat + (t * cost).toNat < UInt64.size := by
+        rw [hinc_nat]; omega
+      have hadd_some : checkedAdd64 (max tat now) (t * cost) = some (max tat now + t * cost) := by
+        unfold checkedAdd64; simp only [hadd_lt, ↓reduceIte]
+      have htat'_nat : (max tat now + t * cost).toNat = (max tat now).toNat + (t * cost).toNat := by
+        rw [UInt64.toNat_add]; exact Nat.mod_eq_of_lt hadd_lt
+      have hcond : satSub64 (max tat now + t * cost) tau ≤ now := by
+        change (satSub64 (max tat now + t * cost) tau).toNat ≤ now.toNat
+        rw [satSub64_toNat, htat'_nat, hinc_nat]
+        omega
+      unfold gcraStep
+      simp [hmul_some, hadd_some, hcond]
+
 end VerifiedRingbuf.Gcra

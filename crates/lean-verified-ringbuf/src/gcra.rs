@@ -101,6 +101,30 @@ pub const fn gcra_decide_pure(
     }
 }
 
+/// Pure, `const`-evaluable exact burst headroom matching
+/// `VerifiedRingbuf.Gcra.gcraRemainingCells` bit-for-bit across `0..=u64::MAX`.
+///
+/// Returns the maximum cell `cost` that [`gcra_decide_pure`] would admit at `now_ns`
+/// without mutating `tat_ns` (zero `u128`, zero overflow; discharged by
+/// `VerifiedRingbuf.Gcra.gcra_remaining_cells_exact`).
+#[inline]
+pub const fn gcra_remaining_cells_pure(cfg: GcraConfig, tat_ns: u64, now_ns: u64) -> u64 {
+    let base = if tat_ns > now_ns { tat_ns } else { now_ns };
+    let debt = base - now_ns;
+    let tau = cfg.delay_variation_tolerance_ns;
+    if tau < debt {
+        return 0;
+    }
+    let burst_budget = tau - debt;
+    let horizon_budget = u64::MAX - base;
+    let avail_ns = if burst_budget < horizon_budget {
+        burst_budget
+    } else {
+        horizon_budget
+    };
+    avail_ns / cfg.emission_interval_ns.get()
+}
+
 /// Lock-free atomic GCRA rate limiter using compare-and-swap over a cache-line-padded `AtomicU64`.
 ///
 /// Available on all targets with native 64-bit atomics (and under `cfg(loom)`). On 32-bit
@@ -153,6 +177,13 @@ impl AtomicGcra {
     #[inline]
     pub fn tat_ns(&self) -> u64 {
         self.tat_ns.0.load(Ordering::Acquire)
+    }
+
+    /// Returns the exact number of cells currently admittable at `now_ns` without mutating TAT.
+    #[inline]
+    pub fn remaining_cells(&self, now_ns: u64) -> u64 {
+        let current = self.tat_ns.0.load(Ordering::Acquire);
+        gcra_remaining_cells_pure(self.cfg, current, now_ns)
     }
 
     /// Atomically evaluates a request of `cost` cells at monotonic timestamp `now_ns`.
