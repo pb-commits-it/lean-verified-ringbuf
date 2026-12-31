@@ -4,11 +4,13 @@
   theorem statement (e.g., to `True` or adding an absurd hypothesis) fails compilation.
 -/
 import VerifiedRingbuf.Spsc
+import VerifiedRingbuf.IndexEpoch
 import VerifiedRingbuf.Gcra
 
 namespace VerifiedRingbuf.SpecPin
 
 open VerifiedRingbuf.Spsc
+open VerifiedRingbuf.IndexEpoch
 open VerifiedRingbuf.Gcra
 
 theorem pin_spsc_producer_slot_disjoint :
@@ -221,5 +223,62 @@ theorem pin_spsc_ext_observation_refinement_from :
       r.trueHwm ≤ 2 ^ k ∧
       r.prodHwm ≤ 2 ^ k :=
   @spsc_ext_observation_refinement_from
+
+theorem pin_bitvec_epoch_sub_exact :
+    ∀ {w k : Nat} (_hk : 1 ≤ k ∧ k ≤ w - 1) (H T : Nat)
+      (_hle : H ≤ T) (_hcap : T - H ≤ 2 ^ k),
+      (BitVec.ofNat w T - BitVec.ofNat w H).toNat = T - H :=
+  @bitvec_epoch_sub_exact
+
+theorem pin_bitvec_epoch_mask_invariant :
+    ∀ {w k : Nat} (_hk : 1 ≤ k ∧ k ≤ w - 1) (N : Nat),
+      (BitVec.ofNat w N &&& BitVec.ofNat w (2 ^ k - 1)).toNat = N % 2 ^ k :=
+  @bitvec_epoch_mask_invariant
+
+theorem pin_bitvec_epoch_capacity_tightness :
+    ∀ (w : Nat) (H : Nat),
+      BitVec.ofNat w (H + 2 ^ w) - BitVec.ofNat w H = 0#w :=
+  @bitvec_epoch_capacity_tightness
+
+theorem pin_spsc_u32_batch_and_two_segment_disjoint :
+    ∀ {k : Nat} (_hk : 1 ≤ k ∧ k ≤ 31)
+      (head tail : UInt32) (w r : Nat)
+      (_hw : (tail - head).toNat + w ≤ 2 ^ k) (_hr : r ≤ (tail - head).toNat),
+      let (wStart, w1, w2) := twoSegSplit32 k tail w
+      let (rStart, r1, r2) := twoSegSplit32 k head r
+      (∀ j < w, ∀ i < (tail - head).toNat,
+        ((tail + j.toUInt32) &&& mask32 k) ≠ ((head + i.toUInt32) &&& mask32 k)) ∧
+      (∀ j1 j2, j1 < j2 → j2 < w →
+        ((tail + j1.toUInt32) &&& mask32 k) ≠ ((tail + j2.toUInt32) &&& mask32 k)) ∧
+      (∀ j1 < w1, ∀ j2 < w2, wStart + j1 ≠ j2) ∧
+      (∀ i1 < r1, ∀ i2 < r2, rStart + i1 ≠ i2) ∧
+      (∀ j < w1, ∀ i < r1, wStart + j ≠ rStart + i) ∧
+      (∀ j < w1, ∀ i < r2, wStart + j ≠ i) ∧
+      (∀ j < w2, ∀ i < r1, j ≠ rStart + i) ∧
+      (∀ j < w2, ∀ i < r2, j ≠ i) :=
+  @spsc_u32_batch_and_two_segment_disjoint
+
+theorem pin_spsc_u32_fifo_refinement_from :
+    ∀ {k : Nat} {α : Type} (_hk : 1 ≤ k ∧ k ≤ 31)
+      (initIdx : UInt32) (ops : List (SpscExtOp α)),
+      let r := runSpscExt32From k initIdx ops
+      let m := runExtListModel (1 <<< k) ops
+      r.core.popped = m.core.popped ∧
+      r.peeked = m.peeked ∧
+      r.trueHwm = m.trueHwm ∧
+      r.pushedTotal = m.pushedTotal ∧
+      r.poppedTotal = m.poppedTotal ∧
+      r.discardedTotal = m.discardedTotal ∧
+      r.pushedTotal = r.poppedTotal + r.discardedTotal + (r.core.tail - r.core.head).toNat ∧
+      r.consHwm ≤ r.trueHwm ∧
+      r.trueHwm ≤ 2 ^ k ∧
+      r.prodHwm ≤ 2 ^ k :=
+  @spsc_u32_fifo_refinement_from
+
+theorem pin_spsc_u64_to_u32_projection_equiv :
+    ∀ {k : Nat} {α : Type} (_hk : 1 ≤ k ∧ k ≤ 31)
+      (initIdx : UInt64) (ops : List (SpscExtOp α)),
+      projExtRing (runSpscExtFrom k initIdx ops) = runSpscExt32From k initIdx.toUInt32 ops :=
+  @spsc_u64_to_u32_projection_equiv
 
 end VerifiedRingbuf.SpecPin

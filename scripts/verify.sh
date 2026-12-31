@@ -24,8 +24,9 @@ cargo +1.85.0 fmt --all -- --check
 cargo +1.85.0 clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings
 
-echo "[verify] no_std embedded target check (thumbv7em-none-eabihf)"
+echo "[verify] no_std 32-bit target checks (thumbv7em-none-eabihf + wasm32-unknown-unknown)"
 cargo +1.85.0 build -p lean-verified-ringbuf --no-default-features --locked --target thumbv7em-none-eabihf
+cargo +1.85.0 build -p lean-verified-ringbuf --no-default-features --locked --target wasm32-unknown-unknown
 
 echo "[verify] Rust test suite + 10,000 differential Lean<->Rust proptest traces (MSRV 1.85.0)"
 cargo +1.85.0 test --workspace --release --locked

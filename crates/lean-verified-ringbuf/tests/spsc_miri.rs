@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::thread;
 
 use lean_verified_ringbuf::{
-    split_static, CachePadded, Consumer, Producer, ReadGrant, RingStorage, WriteGrant,
+    split_static, split_static_u32, CachePadded, Consumer, ConsumerU32, Producer, ProducerU32,
+    ReadGrant, ReadGrantU32, RingStorage, RingStorageU32, WriteGrant, WriteGrantU32,
 };
 
 struct DropTracker {
@@ -189,6 +190,12 @@ fn spsc_layout_and_send_bounds() {
     assert_send::<WriteGrant<'static, Cell<u64>, 4>>();
     assert_send::<ReadGrant<'static, u64, 4>>();
     assert_send::<ReadGrant<'static, Cell<u64>, 4>>();
+    assert_send::<ProducerU32<'static, u64, 4>>();
+    assert_send::<ConsumerU32<'static, u64, 4>>();
+    assert_send::<RingStorageU32<u64, 4>>();
+    assert_send::<WriteGrantU32<'static, u64, 4>>();
+    assert_send::<ReadGrantU32<'static, u64, 4>>();
+    assert_send::<ReadGrantU32<'static, Cell<u64>, 4>>();
 }
 
 #[cfg(feature = "alloc")]
@@ -712,5 +719,132 @@ fn spsc_concurrent_peek_discard_and_push_threads() {
         assert!(pm.high_watermark <= 8);
         assert!(cm.high_watermark <= 8);
         assert_eq!(pm.pushed_total, cm.popped_total + cm.discarded_total);
+    });
+}
+
+#[test]
+fn spsc_u32_wraparound_grants_resplit_and_unwind() {
+    for offset in 0u32..=11 {
+        let seed = u32::MAX.wrapping_sub(3).wrapping_add(offset);
+        let mut storage = RingStorageU32::<u64, 4>::new_with_initial_index(u64::from(seed));
+        let (mut tx, mut rx) = storage.split();
+
+        assert_eq!(tx.available_slots(), 4);
+        assert_eq!(rx.readable_len(), 0);
+        assert_eq!(tx.push_slice(&[10, 20, 30]), 3);
+        assert_eq!(rx.peek(), Some(&10));
+        let mut peek_buf = [0u64; 3];
+        assert_eq!(rx.peek_slice(&mut peek_buf), 3);
+        assert_eq!(peek_buf, [10, 20, 30]);
+        assert_eq!(rx.discard(2), 2);
+        assert_eq!(tx.write_grant(3).commit_copy(&[40, 50, 60]), 3);
+        let rg = rx.read_grant(4);
+        let mut out = [0u64; 4];
+        assert_eq!(rg.copy_to_slice(&mut out), 4);
+        assert_eq!(out, [30, 40, 50, 60]);
+        rg.release(4);
+        assert_eq!(rx.readable_len(), 0);
+    }
+
+    // split_static_u32 claim once
+    static STATIC_U32: RingStorageU32<DropTracker, 4> =
+        RingStorageU32::new_with_initial_index((u32::MAX - 1) as u64);
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (mut stx, mut srx) = split_static_u32(&STATIC_U32).expect("first claim succeeds");
+    assert!(split_static_u32(&STATIC_U32).is_none());
+    assert!(stx.try_push(DropTracker::new(1, &drops)).is_ok());
+    assert!(stx.try_push(DropTracker::new(2, &drops)).is_ok());
+    assert_eq!(srx.discard(1), 1);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    drop(stx);
+    drop(srx);
+    assert_eq!(drops.load(Ordering::Relaxed), 2);
+
+    // mem::forget re-split on RingStorageU32
+    let drops2 = Arc::new(AtomicUsize::new(0));
+    let mut storage2 =
+        RingStorageU32::<DropTracker, 4>::new_with_initial_index((u32::MAX - 1) as u64);
+    {
+        let (mut tx, rx) = storage2.split();
+        assert!(tx.try_push(DropTracker::new(10, &drops2)).is_ok());
+        assert!(tx.try_push(DropTracker::new(11, &drops2)).is_ok());
+        core::mem::forget(tx);
+        drop(rx);
+        assert_eq!(drops2.load(Ordering::Relaxed), 0);
+    }
+    {
+        let (mut tx, mut rx) = storage2.split();
+        assert_eq!(drops2.load(Ordering::Relaxed), 2);
+        assert!(tx.try_push(DropTracker::new(12, &drops2)).is_ok());
+        assert_eq!(rx.try_pop().unwrap().id, 12);
+    }
+    assert_eq!(drops2.load(Ordering::Relaxed), 3);
+
+    // Unwind-safe discard across u32::MAX -> 0
+    struct PanicOnId {
+        id: u64,
+        drops: Arc<AtomicUsize>,
+    }
+    impl Drop for PanicOnId {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+            if self.id == 1 {
+                panic!("intentional u32 discard panic");
+            }
+        }
+    }
+    let pdrops = Arc::new(AtomicUsize::new(0));
+    let mut storage3 =
+        RingStorageU32::<PanicOnId, 4>::new_with_initial_index((u32::MAX - 1) as u64);
+    let (mut tx, mut rx) = storage3.split();
+    for id in 0u64..4 {
+        assert!(tx
+            .try_push(PanicOnId {
+                id,
+                drops: Arc::clone(&pdrops),
+            })
+            .is_ok());
+    }
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = rx.discard(3);
+    }));
+    assert!(res.is_err());
+    assert_eq!(pdrops.load(Ordering::Relaxed), 2);
+    assert_eq!(rx.readable_len(), 2);
+    drop(tx);
+    drop(rx);
+    assert_eq!(pdrops.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn spsc_u32_concurrent_two_thread_wraparound() {
+    let mut storage = RingStorageU32::<u64, 8>::new_with_initial_index((u32::MAX - 3) as u64);
+    let (mut tx, mut rx) = storage.split();
+    let total = 64u64;
+
+    thread::scope(|s| {
+        s.spawn(move || {
+            for v in 0..total {
+                while tx.try_push(v).is_err() {
+                    thread::yield_now();
+                }
+            }
+        });
+        let received = s
+            .spawn(move || {
+                let mut out = Vec::with_capacity(total as usize);
+                while out.len() < total as usize {
+                    if let Some(v) = rx.try_pop() {
+                        out.push(v);
+                    } else {
+                        thread::yield_now();
+                    }
+                }
+                out
+            })
+            .join()
+            .unwrap();
+        let expected: Vec<u64> = (0..total).collect();
+        assert_eq!(received, expected);
     });
 }

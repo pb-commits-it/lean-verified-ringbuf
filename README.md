@@ -14,10 +14,10 @@ Lock-free ring buffers and nanosecond rate limiters fail in the corners: `u64::M
 
 This crate closes those gaps across four independent verification layers:
 
-1. **Lean 4.16.0 kernel proofs (`VerifiedRingbuf/*.lean`):** `97` source-written theorems across 4 modules (`BitVecLemmas`: 11, `Spsc`: 48, `Gcra`: 14, `SpecPin`: 24 frozen statement pins; `313` total kernel `thmInfo` constants including Lean-generated equation lemmas) verified by `lake exe verify-axioms` (`48` theorem/pin targets) using transitive `Lean.CollectAxioms`, a transitive kernel `isUnsafe` walk, frozen `SpecPin` statement pins, private-declaration checks, and a `debug.skipKernelTC` source guard.
-2. **Exhaustive concurrency model checking (`loom`):** 13 `loom::model` schedules verifying causal `UnsafeCell` non-aliasing, `Acquire`/`Release` visibility across `u64::MAX` wrap-around, two-segment slice batching, race-free `DiscardGuard` release/discard vs concurrent push on a full ring, `peek_with`/`peek_slice` + `discard` wrap-around, watermark bounds & element conservation, two-thread concurrent endpoint drops with `0` leaks, and `AtomicGcra` CAS burst enforcement.
-3. **Undefined-behavior & provenance checking (`Miri`):** Both Stacked Borrows and Tree Borrows (`-Zmiri-tree-borrows`) on pinned `nightly-2026-12-22` over `u64::MAX - 3 ..= u64::MAX + 8` wrap-around, two-segment bulk copy across every start offset, zero-copy `WriteGrant`/`ReadGrant` with `Cell<u64>`, non-destructive `peek`/`peek_with`/`peek_slice`, `discard` unwind safety, `split_static`, re-split after `mem::forget`, panicking `Drop`/`commit_with`/`release` unwind safety, zero-sized types, and concurrent threads.
-4. **Differential Lean ↔ Rust oracle testing (`spec-diff-runner`):** `15,000` `proptest` traces (`5,000` legacy SPSC + `5,000` extended SPSC covering `peek`/`peek_slice`/`discard`/refresh-sampled watermarks/resets + `5,000` GCRA) executed step-by-step against the native compiled Lean executable (`lake exe spec-oracle`) with `0` divergence, including per-step verification that every finite `retry_after_ns` admits on retry.
+1. **Lean 4.16.0 kernel proofs (`VerifiedRingbuf/*.lean`):** `134` source-written theorems across 5 modules (`BitVecLemmas`: 11, `Spsc`: 48, `IndexEpoch`: 31, `Gcra`: 14, `SpecPin`: 30 frozen statement pins; `398` total kernel `thmInfo` constants including Lean-generated equation lemmas) verified by `lake exe verify-axioms` (`60` theorem/pin targets) using transitive `Lean.CollectAxioms`, a transitive kernel `isUnsafe` walk, frozen `SpecPin` statement pins, private-declaration checks, and a `debug.skipKernelTC` source guard.
+2. **Exhaustive concurrency model checking (`loom`):** 14 `loom::model` schedules verifying causal `UnsafeCell` non-aliasing, `Acquire`/`Release` visibility across `u64::MAX` and `u32::MAX` (`RingStorageU32`) wrap-around, two-segment slice batching, race-free `DiscardGuard` release/discard vs concurrent push on a full ring, `peek_with`/`peek_slice` + `discard` wrap-around, watermark bounds & element conservation, two-thread concurrent endpoint drops with `0` leaks, and `AtomicGcra` CAS burst enforcement.
+3. **Undefined-behavior & provenance checking (`Miri`):** Both Stacked Borrows and Tree Borrows (`-Zmiri-tree-borrows`) on pinned `nightly-2026-12-22` over `u64::MAX - 3 ..= u64::MAX + 8` and `u32::MAX - 3 ..= u32::MAX + 8` (`RingStorageU32`) wrap-around, two-segment bulk copy across every start offset, zero-copy `WriteGrant`/`ReadGrant` with `Cell<u64>`, non-destructive `peek`/`peek_with`/`peek_slice`, `discard` unwind safety, `split_static`/`split_static_u32`, re-split after `mem::forget`, panicking `Drop`/`commit_with`/`release` unwind safety, zero-sized types, and concurrent threads.
+4. **Differential Lean ↔ Rust oracle testing (`spec-diff-runner`):** `20,000` `proptest` traces (`5,000` legacy SPSC + `5,000` extended SPSC + `5,000` 32-bit `spsc32` exercising `RingStorageU32` across `u32::MAX -> 0` + `5,000` GCRA) executed step-by-step against the native compiled Lean executable (`lake exe spec-oracle`) with `0` divergence, including per-step verification that every finite `retry_after_ns` admits on retry.
 
 ## Two Subtle GCRA Failure Modes Ruled Out by Formal Proofs
 
@@ -44,6 +44,12 @@ This crate closes those gaps across four independent verification layers:
 | `Spsc.spsc_watermark_epoch_monotone` | `propext, Quot.sound, Classical.choice` | Watermarks are monotonically non-decreasing (`<= CAP`) within each reset-free epoch and reset to `0` on `reset_watermark()` |
 | `Spsc.spsc_telemetry_conservation` | `propext, Quot.sound, Classical.choice` | Exact element conservation `pushed_total == popped_total + discarded_total + len` across all ops and wraps |
 | `Spsc.spsc_ext_observation_refinement_from` | `propext, Quot.sound, Classical.choice` | Joint refinement of `popped`, `peeked`, `true_hwm`, counters, and watermark bounds from any wrapping `initIdx` |
+| `IndexEpoch.bitvec_epoch_sub_exact` | `propext, Quot.sound` | Parametric `BitVec w` (`w ∈ {32, 64}`) modular diff equals exact `T - H` across arbitrary `2^w` epochs when `T - H <= 2^k <= 2^(w-1)` |
+| `IndexEpoch.bitvec_epoch_mask_invariant` | `propext, Quot.sound, Classical.choice` | Slot masking `(BitVec.ofNat w N) &&& (2^k - 1)` equals `N % 2^k` across arbitrary `2^w` epoch wraps |
+| `IndexEpoch.bitvec_epoch_capacity_tightness` | `propext` | Full/empty collision at `k = w`, proving `CAP <= 2^31` is tight for 32-bit `u32`/`usize` |
+| `IndexEpoch.spsc_u32_batch_and_two_segment_disjoint` | `propext, Quot.sound, Classical.choice` | `RingStorageCore<T, u32, CAP>` (`AtomicU32`) bulk & two-segment `UnsafeCell` non-aliasing across `u32::MAX -> 0` |
+| `IndexEpoch.spsc_u32_fifo_refinement_from` | `propext, Quot.sound, Classical.choice` | `RingStorageCore<T, u32, CAP>` refines extended FIFO observations, peek, watermarks, and conservation from any `initIdx : UInt32` |
+| `IndexEpoch.spsc_u64_to_u32_projection_equiv` | `propext, Quot.sound, Classical.choice` | `UInt64 -> UInt32` index projection commutes with `stepSpscExt` for `1 <= k <= 31` (`usize` cast soundness) |
 | `Gcra.gcra_tat_monotone` | `propext, Quot.sound` | `AtomicGcra::check_and_update` CAS state monotonicity under clock skew & overflow |
 | `Gcra.gcra_overflow_safe` | `propext, Quot.sound, Classical.choice` | Zero wrap-around or saturation loss on every admitted `gcra_decide_pure` step |
 | `Gcra.gcra_retry_after_zero_iff_allowed` | `propext, Quot.sound` | `GcraDecision::retry_after_ns == 0` if and only if `allowed == true` |
@@ -51,7 +57,7 @@ This crate closes those gaps across four independent verification layers:
 | `Gcra.gcra_window_rate_bound_unordered` | `propext, Quot.sound, Classical.choice` | `accepted * T <= (hi - lo) + tau` for arbitrary unordered concurrent CAS linearizations |
 | `Gcra.gcra_window_rate_bound_tight` / `gcra_window_rate_bound` | `propext, Quot.sound, Classical.choice` | `accepted * T <= (t_last - t_first) + tau` over any monotone `UInt64` trace |
 
-All `24` exported theorems (`48` theorem/pin targets) are pinned verbatim in `VerifiedRingbuf/SpecPin.lean` so weakening any statement fails the kernel build.
+All `30` exported theorems (`60` theorem/pin targets across `5` verified modules) are pinned verbatim in `VerifiedRingbuf/SpecPin.lean` so weakening any statement fails the kernel build.
 
 ## Measured Benchmarks (AMD Ryzen 7 9700X, CPU-Only)
 
@@ -103,7 +109,7 @@ let decision = limiter.check_and_update(1_000, NonZeroU64::new(1).unwrap());
 assert!(decision.allowed && decision.retry_after_ns == 0);
 ```
 
-For stack/scoped use without `'static`, call `RingStorage::split(&mut storage)`. With `--features alloc`, `new_spsc::<T, CAP>()` returns `Arc`-backed `(OwnedProducer, OwnedConsumer)` handles. On 32-bit targets without 64-bit atomics (`thumbv7em-none-eabihf`), `RingStorage` automatically uses native lock-free `AtomicU32` indices (`0` spinlocks) and `gcra_decide_pure` stays available without atomics.
+For stack/scoped use without `'static`, call `RingStorage::split(&mut storage)`. With `--features alloc`, `new_spsc::<T, CAP>()` and `new_spsc_u32::<T, CAP>()` return `Arc`-backed `(OwnedProducer, OwnedConsumer)` handles. Both `RingStorage` (native width) and `RingStorageU32` (explicit `AtomicU32` on every host, plus `split_static_u32`) share one parameterized `RingStorageCore<T, I: RingIndex, CAP>` implementation with `0` duplicated `unsafe` code; on 32-bit targets without 64-bit atomics (`thumbv7em-none-eabihf`, `wasm32-unknown-unknown`), `RingStorage` automatically resolves to `RingStorageU32` (`0` spinlocks) and `gcra_decide_pure` stays available without atomics.
 
 ## Reproducing Every Verification Gate
 
@@ -117,7 +123,8 @@ Individual entrypoints:
 lake build && lake exe verify-axioms                                             # Lean 4 proofs + SpecPin + axiom gate
 cargo +1.85.0 clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo +1.85.0 build -p lean-verified-ringbuf --no-default-features --locked --target thumbv7em-none-eabihf
-cargo +1.85.0 test -p spec-diff-runner --release --locked -- --nocapture         # 10,000 Lean <-> Rust differential traces
+cargo +1.85.0 build -p lean-verified-ringbuf --no-default-features --locked --target wasm32-unknown-unknown
+cargo +1.85.0 test -p spec-diff-runner --release --locked -- --nocapture         # 20,000 Lean <-> Rust differential traces
 RUSTFLAGS="--cfg loom" cargo +1.85.0 test -p lean-verified-ringbuf --release --test loom_spsc --locked
 cargo +nightly-2026-12-22 miri test -p lean-verified-ringbuf --all-features --locked
 MIRIFLAGS="-Zmiri-tree-borrows" cargo +nightly-2026-12-22 miri test -p lean-verified-ringbuf --all-features --locked

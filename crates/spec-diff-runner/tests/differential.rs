@@ -1,7 +1,9 @@
 use std::num::NonZeroU64;
 use std::sync::{Mutex, OnceLock};
 
-use lean_verified_ringbuf::{gcra_decide_pure, AtomicGcra, GcraConfig, RingStorage};
+use lean_verified_ringbuf::{
+    gcra_decide_pure, AtomicGcra, GcraConfig, RingStorage, RingStorageU32,
+};
 use proptest::prelude::*;
 use spec_diff_runner::{
     GcraTraceReq, GcraTraceResp, OracleClient, SpscTraceReq, SpscTraceResp, WireGcraStep,
@@ -45,6 +47,18 @@ fn edge_u64(cap_hint: u64) -> impl Strategy<Value = u64> {
         3 => Just(cap_hint.saturating_add(1)),
         5 => (u64::MAX - 8)..=u64::MAX,
         4 => any::<u64>(),
+    ]
+}
+
+fn edge_u32(cap_hint: u32) -> impl Strategy<Value = u32> {
+    prop_oneof![
+        3 => Just(0u32),
+        2 => Just(1u32),
+        3 => Just(cap_hint.saturating_sub(1)),
+        3 => Just(cap_hint),
+        3 => Just(cap_hint.saturating_add(1)),
+        6 => (u32::MAX - 8)..=u32::MAX,
+        4 => any::<u32>(),
     ]
 }
 
@@ -298,6 +312,156 @@ fn verify_spsc_ext_const<const CAP: usize>(k: usize, init_idx: u64, ops: &[ExtMo
     );
 }
 
+fn verify_spsc32_ext_const<const CAP: usize>(k: usize, init_idx: u32, ops: &[ExtModelOp]) {
+    let wire_ops: Vec<WireSpscOp> = ops
+        .iter()
+        .map(|op| match op {
+            ExtModelOp::Push(v) => WireSpscOp::Push { v: v.to_string() },
+            ExtModelOp::Pop => WireSpscOp::Pop,
+            ExtModelOp::PushSlice(vs) => WireSpscOp::PushSlice {
+                vs: vs.iter().map(ToString::to_string).collect(),
+            },
+            ExtModelOp::PopSlice(n) => WireSpscOp::PopSlice { n: *n },
+            ExtModelOp::Peek => WireSpscOp::Peek,
+            ExtModelOp::PeekSlice(n) => WireSpscOp::PeekSlice { n: *n },
+            ExtModelOp::Discard(n) => WireSpscOp::Discard { n: *n },
+            ExtModelOp::AvailableSlots => WireSpscOp::AvailableSlots,
+            ExtModelOp::ReadableLen => WireSpscOp::ReadableLen,
+            ExtModelOp::ResetProdWatermark => WireSpscOp::ResetProdWatermark,
+            ExtModelOp::ResetConsWatermark => WireSpscOp::ResetConsWatermark,
+        })
+        .collect();
+
+    let req = SpscTraceReq {
+        kind: "spsc32",
+        k,
+        init_idx: init_idx.to_string(),
+        ops: wire_ops,
+    };
+    let resp: SpscTraceResp = oracle().lock().expect("oracle lock").call(&req);
+    assert!(resp.ok, "oracle error: {:?}", resp.error);
+    assert_eq!(resp.results.len(), ops.len());
+
+    let mut storage = RingStorageU32::<u64, CAP>::new_with_initial_index(u64::from(init_idx));
+    let (mut tx, mut rx) = storage.split();
+
+    for (step_idx, (op, expected)) in ops.iter().zip(resp.results.iter()).enumerate() {
+        match op {
+            ExtModelOp::Push(v) => {
+                let ok = tx.try_push(*v).is_ok();
+                assert_eq!(
+                    expected["ok"].as_bool(),
+                    Some(ok),
+                    "spsc32 push ok mismatch at step {step_idx} (CAP={CAP}, seed={init_idx})"
+                );
+            }
+            ExtModelOp::Pop => {
+                let popped = rx.try_pop();
+                let exp_v = expected["v"].as_str().map(|s| s.parse::<u64>().unwrap());
+                assert_eq!(
+                    exp_v, popped,
+                    "spsc32 pop mismatch at step {step_idx} (CAP={CAP}, seed={init_idx})"
+                );
+            }
+            ExtModelOp::PushSlice(vs) => {
+                let n = tx.push_slice(vs);
+                assert_eq!(
+                    expected["n"].as_u64(),
+                    Some(n as u64),
+                    "spsc32 push_slice mismatch at step {step_idx}"
+                );
+            }
+            ExtModelOp::PopSlice(count) => {
+                let mut dst = vec![0u64; *count];
+                let n = rx.pop_slice(&mut dst);
+                let got: Vec<u64> = dst[..n].to_vec();
+                let exp: Vec<u64> = expected["vs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|j| j.as_str().unwrap().parse::<u64>().unwrap())
+                    .collect();
+                assert_eq!(exp, got, "spsc32 pop_slice mismatch at step {step_idx}");
+            }
+            ExtModelOp::Peek => {
+                let peeked = rx.peek().copied();
+                let exp_v = expected["v"].as_str().map(|s| s.parse::<u64>().unwrap());
+                assert_eq!(exp_v, peeked, "spsc32 peek mismatch at step {step_idx}");
+            }
+            ExtModelOp::PeekSlice(count) => {
+                let mut dst = vec![0u64; *count];
+                let n = rx.peek_slice(&mut dst);
+                let got: Vec<u64> = dst[..n].to_vec();
+                let exp: Vec<u64> = expected["vs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|j| j.as_str().unwrap().parse::<u64>().unwrap())
+                    .collect();
+                assert_eq!(exp, got, "spsc32 peek_slice mismatch at step {step_idx}");
+            }
+            ExtModelOp::Discard(count) => {
+                let n = rx.discard(*count);
+                assert_eq!(
+                    expected["n"].as_u64(),
+                    Some(n as u64),
+                    "spsc32 discard mismatch at step {step_idx}"
+                );
+            }
+            ExtModelOp::AvailableSlots => {
+                let free = tx.available_slots();
+                assert_eq!(
+                    expected["free"].as_u64(),
+                    Some(free as u64),
+                    "spsc32 available_slots mismatch at step {step_idx}"
+                );
+            }
+            ExtModelOp::ReadableLen => {
+                let len = rx.readable_len();
+                assert_eq!(
+                    expected["len"].as_u64(),
+                    Some(len as u64),
+                    "spsc32 readable_len mismatch at step {step_idx}"
+                );
+            }
+            ExtModelOp::ResetProdWatermark => {
+                tx.reset_watermark();
+            }
+            ExtModelOp::ResetConsWatermark => {
+                rx.reset_watermark();
+            }
+        }
+    }
+
+    let pm = tx.metrics();
+    let cm = rx.metrics();
+    assert_eq!(pm.high_watermark, resp.prod_hwm, "spsc32 prod_hwm mismatch");
+    assert_eq!(cm.high_watermark, resp.cons_hwm, "spsc32 cons_hwm mismatch");
+    assert_eq!(pm.pushed_total, resp.pushed, "spsc32 pushed mismatch");
+    assert_eq!(cm.popped_total, resp.popped, "spsc32 popped mismatch");
+    assert_eq!(
+        cm.discarded_total, resp.discarded,
+        "spsc32 discarded mismatch"
+    );
+    assert_eq!(
+        pm.full_rejections, resp.full_rejections,
+        "spsc32 full_rejections mismatch"
+    );
+    assert_eq!(
+        cm.empty_polls, resp.empty_polls,
+        "spsc32 empty_polls mismatch"
+    );
+    assert!(cm.high_watermark <= resp.true_hwm && resp.true_hwm <= CAP);
+    assert!(pm.high_watermark <= CAP);
+
+    let final_len = rx.readable_len();
+    assert_eq!(final_len, resp.len, "spsc32 final len mismatch");
+    assert_eq!(
+        pm.pushed_total,
+        cm.popped_total + cm.discarded_total + final_len as u64
+    );
+}
+
 fn verify_gcra_trace(t: u64, tau: u64, init_tat: u64, steps: &[(u64, u64)]) {
     let req = GcraTraceReq {
         kind: "gcra",
@@ -420,6 +584,36 @@ fn diff_spsc_ext_5000_traces_zero_divergence() {
 }
 
 #[test]
+fn diff_spsc32_5000_traces_zero_divergence() {
+    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
+        cases: 5_000,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    });
+    let strat = prop_oneof![Just(1usize), Just(2), Just(3), Just(4), Just(6)].prop_flat_map(|k| {
+        let cap = 1u32 << k;
+        (
+            Just(k),
+            edge_u32(cap),
+            prop::collection::vec(spsc_ext_op_strategy(), 1..=36),
+        )
+    });
+    runner
+        .run(&strat, |(k, init_idx, ops)| {
+            match k {
+                1 => verify_spsc32_ext_const::<2>(1, init_idx, &ops),
+                2 => verify_spsc32_ext_const::<4>(2, init_idx, &ops),
+                3 => verify_spsc32_ext_const::<8>(3, init_idx, &ops),
+                4 => verify_spsc32_ext_const::<16>(4, init_idx, &ops),
+                6 => verify_spsc32_ext_const::<64>(6, init_idx, &ops),
+                _ => unreachable!(),
+            }
+            Ok(())
+        })
+        .expect("5,000 differential spsc32 traces must match Lean oracle with 0 divergence");
+}
+
+#[test]
 fn diff_gcra_5000_traces_zero_divergence() {
     let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
         cases: 5_000,
@@ -462,6 +656,7 @@ fn diff_oracle_input_bounds_and_boundary_regression() {
         r#"{"kind":"unknown"}"#,
         r#"{"kind":"spsc","k":0,"init_idx":"0","ops":[]}"#,
         r#"{"kind":"spsc","k":13,"init_idx":"0","ops":[]}"#,
+        r#"{"kind":"spsc32","k":2,"init_idx":"4294967296","ops":[]}"#,
         r#"{"kind":"gcra","t":"18446744073709551616","tau":"0","init_tat":"0","steps":[]}"#,
         deeply_nested.as_str(),
         oversized_line.as_str(),
@@ -499,6 +694,20 @@ fn diff_oracle_input_bounds_and_boundary_regression() {
             ExtModelOp::PushSlice(vec![40, 50, 60]),
             ExtModelOp::ReadableLen,
             ExtModelOp::ResetConsWatermark,
+            ExtModelOp::PopSlice(4),
+        ],
+    );
+    verify_spsc32_ext_const::<4>(
+        2,
+        u32::MAX - 1,
+        &[
+            ExtModelOp::PushSlice(vec![10, 20, 30]),
+            ExtModelOp::Peek,
+            ExtModelOp::PeekSlice(3),
+            ExtModelOp::Discard(2),
+            ExtModelOp::AvailableSlots,
+            ExtModelOp::PushSlice(vec![40, 50, 60]),
+            ExtModelOp::ReadableLen,
             ExtModelOp::PopSlice(4),
         ],
     );

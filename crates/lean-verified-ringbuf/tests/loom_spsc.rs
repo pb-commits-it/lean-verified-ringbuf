@@ -7,7 +7,8 @@ use loom::thread;
 use std::num::NonZeroU64;
 
 use lean_verified_ringbuf::{
-    new_spsc, new_spsc_with_initial_index, AtomicGcra, GcraConfig, RingStorage,
+    new_spsc, new_spsc_u32_with_initial_index, new_spsc_with_initial_index, AtomicGcra, GcraConfig,
+    RingStorage,
 };
 
 struct DropItem {
@@ -430,5 +431,33 @@ fn loom_watermark_bounds_and_conservation() {
             pm.pushed_total,
             cm.popped_total + cm.discarded_total + remaining
         );
+    });
+}
+
+#[test]
+fn loom_u32_wraparound_push_pop_discard_and_drop() {
+    loom::model(|| {
+        let drops = Arc::new(AtomicUsize::new(0));
+        // Exercises the exact production 32-bit monomorphization RingStorageCore<DropItem, u32, 2>
+        // directly across the u32::MAX -> 0 wrap-around boundary.
+        let (mut tx, mut rx) = new_spsc_u32_with_initial_index::<DropItem, 2>(u32::MAX - 1);
+        assert!(tx.try_push(DropItem::new(0, &drops)).is_ok());
+        assert!(tx.try_push(DropItem::new(1, &drops)).is_ok());
+
+        let p_drops = Arc::clone(&drops);
+        let producer = thread::spawn(move || {
+            let _ = tx.try_push(DropItem::new(2, &p_drops));
+            drop(tx);
+        });
+
+        assert_eq!(rx.discard(1), 1);
+        if let Some(item) = rx.try_pop() {
+            assert_eq!(item.val, 1);
+            drop(item);
+        }
+        drop(rx);
+
+        producer.join().unwrap();
+        assert_eq!(drops.load(Ordering::Acquire), 3);
     });
 }

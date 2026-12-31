@@ -6,10 +6,12 @@
 -/
 import Lean.Data.Json
 import VerifiedRingbuf.Spsc
+import VerifiedRingbuf.IndexEpoch
 import VerifiedRingbuf.Gcra
 
 open Lean
 open VerifiedRingbuf.Spsc
+open VerifiedRingbuf.IndexEpoch
 open VerifiedRingbuf.Gcra
 
 private def maxLineBytes : Nat := 262144
@@ -24,6 +26,14 @@ private def parseU64Str (j : Json) : Except String UInt64 := do
   if n >= UInt64.size then
     throw s!"u64 overflow in decimal string: {s}"
   return UInt64.ofNat n
+
+private def parseU32Str (j : Json) : Except String UInt32 := do
+  let s ← j.getStr?
+  let some n := s.toNat?
+    | throw s!"invalid unsigned decimal string: {s}"
+  if n >= UInt32.size then
+    throw s!"u32 overflow in decimal string: {s}"
+  return UInt32.ofNat n
 
 private def u64Json (v : UInt64) : Json :=
   Json.str (toString v.toNat)
@@ -175,6 +185,123 @@ private def runSpscTrace (obj : Json) : Except String Json := do
     ("len", Json.num finalLen)
   ]
 
+private def runSpsc32Trace (obj : Json) : Except String Json := do
+  let kNat ← (← obj.getObjVal? "k").getNat?
+  if kNat < 1 || kNat > 12 then
+    throw s!"k out of oracle bounds [1, 12]: {kNat}"
+  let initIdx ← parseU32Str (← obj.getObjVal? "init_idx")
+  let opsArr ← (← obj.getObjVal? "ops").getArr?
+  if opsArr.size > maxOpsPerTrace then
+    throw s!"ops count exceeds limit {maxOpsPerTrace}"
+  let cap := (cap32 kNat).toNat
+  let mut ring : SpscExtRing32 kNat UInt64 := initSpscExtRing32 kNat initIdx
+  let mut results : Array Json := #[]
+  for opJ in opsArr do
+    let opName ← (← opJ.getObjVal? "op").getStr?
+    match opName with
+    | "push" =>
+      let v ← parseU64Str (← opJ.getObjVal? "v")
+      let beforeLen := (ring.core.tail - ring.core.head).toNat
+      let ring' := stepSpscExt32 ring (.base (.push v))
+      let afterLen := (ring'.core.tail - ring'.core.head).toNat
+      ring := ring'
+      results := results.push (Json.mkObj [("ok", Json.bool (afterLen > beforeLen)), ("len", Json.num afterLen)])
+    | "pop" =>
+      let prevPoppedLen := ring.core.popped.length
+      let ring' := stepSpscExt32 ring (.base .pop)
+      let poppedVal := ring'.core.popped[prevPoppedLen]?.join
+      let afterLen := (ring'.core.tail - ring'.core.head).toNat
+      ring := ring'
+      let vJson := match poppedVal with | some v => u64Json v | none => Json.null
+      results := results.push (Json.mkObj [("v", vJson), ("len", Json.num afterLen)])
+    | "push_slice" =>
+      let vsArr ← (← opJ.getObjVal? "vs").getArr?
+      if vsArr.size > maxSliceItems then
+        throw s!"push_slice length exceeds limit {maxSliceItems}"
+      let mut vsAcc : List UInt64 := []
+      for item in vsArr do
+        vsAcc := (← parseU64Str item) :: vsAcc
+      let beforeLen := (ring.core.tail - ring.core.head).toNat
+      let ring' := stepSpscExt32 ring (.base (.pushSlice vsAcc.reverse))
+      let afterLen := (ring'.core.tail - ring'.core.head).toNat
+      ring := ring'
+      results := results.push (Json.mkObj [("n", Json.num (afterLen - beforeLen)), ("len", Json.num afterLen)])
+    | "pop_slice" =>
+      let count ← (← opJ.getObjVal? "n").getNat?
+      if count > maxSliceItems then
+        throw s!"pop_slice count exceeds limit {maxSliceItems}"
+      let prevPoppedLen := ring.core.popped.length
+      let ring' := stepSpscExt32 ring (.base (.popSlice count))
+      let newlyPopped := ring'.core.popped.drop prevPoppedLen
+      let afterLen := (ring'.core.tail - ring'.core.head).toNat
+      ring := ring'
+      let mut outArr : Array Json := #[]
+      for optV in newlyPopped do
+        match optV with
+        | some v => outArr := outArr.push (u64Json v)
+        | none => pure ()
+      results := results.push (Json.mkObj [("vs", Json.arr outArr), ("len", Json.num afterLen)])
+    | "peek" =>
+      let prevPeekedLen := ring.peeked.length
+      let ring' := stepSpscExt32 ring .peek
+      let peekedVal := ring'.peeked[prevPeekedLen]?.join
+      ring := ring'
+      let vJson := match peekedVal with | some v => u64Json v | none => Json.null
+      results := results.push (Json.mkObj [("v", vJson)])
+    | "peek_slice" =>
+      let count ← (← opJ.getObjVal? "n").getNat?
+      if count > maxSliceItems then
+        throw s!"peek_slice count exceeds limit {maxSliceItems}"
+      let prevPeekedLen := ring.peeked.length
+      let ring' := stepSpscExt32 ring (.peekSlice count)
+      let newlyPeeked := ring'.peeked.drop prevPeekedLen
+      ring := ring'
+      let mut outArr : Array Json := #[]
+      for optV in newlyPeeked do
+        match optV with
+        | some v => outArr := outArr.push (u64Json v)
+        | none => pure ()
+      results := results.push (Json.mkObj [("vs", Json.arr outArr)])
+    | "discard" =>
+      let count ← (← opJ.getObjVal? "n").getNat?
+      if count > maxSliceItems then
+        throw s!"discard count exceeds limit {maxSliceItems}"
+      let prevDisc := ring.discardedTotal
+      let ring' := stepSpscExt32 ring (.discard count)
+      ring := ring'
+      results := results.push (Json.mkObj [("n", Json.num (ring'.discardedTotal - prevDisc))])
+    | "available_slots" =>
+      let ring' := stepSpscExt32 ring .availableSlots
+      let free := cap - (ring'.core.tail - ring'.prodCachedHead).toNat
+      ring := ring'
+      results := results.push (Json.mkObj [("free", Json.num free)])
+    | "readable_len" =>
+      let ring' := stepSpscExt32 ring .readableLen
+      let avail := (ring'.consCachedTail - ring'.core.head).toNat
+      ring := ring'
+      results := results.push (Json.mkObj [("len", Json.num avail)])
+    | "reset_prod_watermark" =>
+      ring := stepSpscExt32 ring .resetProdWatermark
+      results := results.push (Json.mkObj [])
+    | "reset_cons_watermark" =>
+      ring := stepSpscExt32 ring .resetConsWatermark
+      results := results.push (Json.mkObj [])
+    | other => throw s!"unknown spsc32 op: {other}"
+  let finalLen := (ring.core.tail - ring.core.head).toNat
+  return Json.mkObj [
+    ("ok", Json.bool true),
+    ("results", Json.arr results),
+    ("prod_hwm", Json.num ring.prodHwm),
+    ("cons_hwm", Json.num ring.consHwm),
+    ("true_hwm", Json.num ring.trueHwm),
+    ("pushed", Json.num ring.pushedTotal),
+    ("popped", Json.num ring.poppedTotal),
+    ("discarded", Json.num ring.discardedTotal),
+    ("full_rejections", Json.num ring.fullRejections),
+    ("empty_polls", Json.num ring.emptyPolls),
+    ("len", Json.num finalLen)
+  ]
+
 private def runGcraTrace (obj : Json) : Except String Json := do
   let t ← parseU64Str (← obj.getObjVal? "t")
   let tau ← parseU64Str (← obj.getObjVal? "tau")
@@ -212,6 +339,7 @@ private def handleLine (line : String) : Json :=
         let kind ← (← j.getObjVal? "kind").getStr?
         match kind with
         | "spsc" => runSpscTrace j
+        | "spsc32" => runSpsc32Trace j
         | "gcra" => runGcraTrace j
         | other => throw s!"unknown trace kind: {other}"
       match res with

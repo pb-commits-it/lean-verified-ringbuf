@@ -1,4 +1,5 @@
 import VerifiedRingbuf.BitVecLemmas
 import VerifiedRingbuf.Spsc
+import VerifiedRingbuf.IndexEpoch
 import VerifiedRingbuf.Gcra
 import VerifiedRingbuf.SpecPin

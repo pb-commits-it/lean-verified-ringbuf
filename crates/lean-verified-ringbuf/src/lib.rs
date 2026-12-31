@@ -82,6 +82,35 @@
 //! let _ = rx.try_pop();
 //! drop(grant);
 //! ```
+//!
+//! Explicitly 32-bit-indexed handles (`ProducerU32`, `ConsumerU32`, `ReadGrantU32`,
+//! `RingStorageU32`) enforce the identical `!Sync` / `T: Send` bounds:
+//!
+//! ```compile_fail,E0277
+//! use lean_verified_ringbuf::ProducerU32;
+//! fn assert_sync<T: Sync>() {}
+//! assert_sync::<ProducerU32<'static, u64, 4>>();
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use lean_verified_ringbuf::ConsumerU32;
+//! fn assert_sync<T: Sync>() {}
+//! assert_sync::<ConsumerU32<'static, u64, 4>>();
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use core::cell::Cell;
+//! use lean_verified_ringbuf::ReadGrantU32;
+//! fn assert_sync<T: Sync>() {}
+//! assert_sync::<ReadGrantU32<'static, Cell<u64>, 4>>();
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use std::rc::Rc;
+//! use lean_verified_ringbuf::RingStorageU32;
+//! fn assert_sync<T: Sync>() {}
+//! assert_sync::<RingStorageU32<Rc<()>, 4>>();
+//! ```
 #![no_std]
 #![warn(missing_docs)]
 
@@ -100,10 +129,17 @@ mod owned;
 pub use gcra::AtomicGcra;
 pub use gcra::{gcra_decide_pure, GcraConfig, GcraDecision};
 pub use spsc::{
-    split_static, CachePadded, Consumer, ConsumerMetrics, Producer, ProducerMetrics, RingStorage,
+    split_static, split_static_u32, CachePadded, Consumer, ConsumerCore, ConsumerMetrics,
+    ConsumerU32, Producer, ProducerCore, ProducerMetrics, ProducerU32, RingStorage,
+    RingStorageCore, RingStorageU32,
 };
 #[cfg(not(loom))]
-pub use spsc::{ReadGrant, WriteGrant};
+pub use spsc::{ReadGrant, ReadGrantCore, ReadGrantU32, WriteGrant, WriteGrantCore, WriteGrantU32};
+pub use sync::{NativeIndex, RingIndex};
 
 #[cfg(any(feature = "alloc", loom))]
-pub use owned::{new_spsc, new_spsc_with_initial_index, OwnedConsumer, OwnedProducer};
+pub use owned::{
+    new_spsc, new_spsc_u32, new_spsc_u32_with_initial_index, new_spsc_with_initial_index,
+    OwnedConsumer, OwnedConsumerCore, OwnedConsumerU32, OwnedProducer, OwnedProducerCore,
+    OwnedProducerU32,
+};

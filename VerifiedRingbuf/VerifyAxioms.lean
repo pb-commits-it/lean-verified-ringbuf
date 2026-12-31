@@ -12,6 +12,7 @@
 import Lean
 import VerifiedRingbuf.BitVecLemmas
 import VerifiedRingbuf.Spsc
+import VerifiedRingbuf.IndexEpoch
 import VerifiedRingbuf.Gcra
 import VerifiedRingbuf.SpecPin
 
@@ -38,6 +39,12 @@ private def defaultTargets : List Name :=
   , ``VerifiedRingbuf.Spsc.spsc_watermark_epoch_monotone
   , ``VerifiedRingbuf.Spsc.spsc_telemetry_conservation
   , ``VerifiedRingbuf.Spsc.spsc_ext_observation_refinement_from
+  , ``VerifiedRingbuf.IndexEpoch.bitvec_epoch_sub_exact
+  , ``VerifiedRingbuf.IndexEpoch.bitvec_epoch_mask_invariant
+  , ``VerifiedRingbuf.IndexEpoch.bitvec_epoch_capacity_tightness
+  , ``VerifiedRingbuf.IndexEpoch.spsc_u32_batch_and_two_segment_disjoint
+  , ``VerifiedRingbuf.IndexEpoch.spsc_u32_fifo_refinement_from
+  , ``VerifiedRingbuf.IndexEpoch.spsc_u64_to_u32_projection_equiv
   , ``VerifiedRingbuf.Gcra.gcra_tat_monotone
   , ``VerifiedRingbuf.Gcra.gcra_overflow_safe
   , ``VerifiedRingbuf.Gcra.gcra_retry_after_zero_iff_allowed
@@ -62,6 +69,12 @@ private def defaultTargets : List Name :=
   , ``VerifiedRingbuf.SpecPin.pin_spsc_watermark_epoch_monotone
   , ``VerifiedRingbuf.SpecPin.pin_spsc_telemetry_conservation
   , ``VerifiedRingbuf.SpecPin.pin_spsc_ext_observation_refinement_from
+  , ``VerifiedRingbuf.SpecPin.pin_bitvec_epoch_sub_exact
+  , ``VerifiedRingbuf.SpecPin.pin_bitvec_epoch_mask_invariant
+  , ``VerifiedRingbuf.SpecPin.pin_bitvec_epoch_capacity_tightness
+  , ``VerifiedRingbuf.SpecPin.pin_spsc_u32_batch_and_two_segment_disjoint
+  , ``VerifiedRingbuf.SpecPin.pin_spsc_u32_fifo_refinement_from
+  , ``VerifiedRingbuf.SpecPin.pin_spsc_u64_to_u32_projection_equiv
   , ``VerifiedRingbuf.SpecPin.pin_gcra_tat_monotone
   , ``VerifiedRingbuf.SpecPin.pin_gcra_overflow_safe
   , ``VerifiedRingbuf.SpecPin.pin_gcra_retry_after_zero_iff_allowed
@@ -74,6 +87,7 @@ private def defaultTargets : List Name :=
 private def verifiedModules : List Name :=
   [ `VerifiedRingbuf.BitVecLemmas
   , `VerifiedRingbuf.Spsc
+  , `VerifiedRingbuf.IndexEpoch
   , `VerifiedRingbuf.Gcra
   , `VerifiedRingbuf.SpecPin
   ]
@@ -81,6 +95,7 @@ private def verifiedModules : List Name :=
 private def verifiedSourceFiles : List String :=
   [ "VerifiedRingbuf/BitVecLemmas.lean"
   , "VerifiedRingbuf/Spsc.lean"
+  , "VerifiedRingbuf/IndexEpoch.lean"
   , "VerifiedRingbuf/Gcra.lean"
   , "VerifiedRingbuf/SpecPin.lean"
   ]

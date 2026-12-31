@@ -3,31 +3,26 @@
 use core::cell::Cell;
 use core::marker::PhantomData;
 
-use crate::spsc::{ConsumerMetrics, ProducerMetrics, RingStorage};
+use crate::spsc::{ConsumerMetrics, ProducerMetrics, RingStorageCore};
 #[cfg(not(loom))]
-use crate::spsc::{ReadGrant, WriteGrant};
-use crate::sync::{Arc, Index};
+use crate::spsc::{ReadGrantCore, WriteGrantCore};
+use crate::sync::{Arc, NativeIndex, RingIndex};
 
-/// Allocates a new heap-backed SPSC ring buffer and returns owned `(Producer, Consumer)` handles.
-pub fn new_spsc<T: Send, const CAP: usize>() -> (OwnedProducer<T, CAP>, OwnedConsumer<T, CAP>) {
-    new_spsc_with_initial_index(0)
-}
-
-/// Allocates a new heap-backed SPSC ring buffer seeded at `initial_index`.
-pub fn new_spsc_with_initial_index<T: Send, const CAP: usize>(
+fn new_spsc_core<T: Send, I: RingIndex, const CAP: usize>(
     initial_index: u64,
-) -> (OwnedProducer<T, CAP>, OwnedConsumer<T, CAP>) {
-    let storage = Arc::new(RingStorage::<T, CAP>::new_with_initial_index(initial_index));
+) -> (OwnedProducerCore<T, I, CAP>, OwnedConsumerCore<T, I, CAP>) {
+    let storage =
+        Arc::new(RingStorageCore::<T, I, CAP>::new_runtime_with_initial_index(initial_index));
     let (head, tail) = storage.arm_two_halves();
     (
-        OwnedProducer {
+        OwnedProducerCore {
             storage: Arc::clone(&storage),
             cached_head: head,
             cached_tail: tail,
             metrics: ProducerMetrics::default(),
             _not_sync: PhantomData,
         },
-        OwnedConsumer {
+        OwnedConsumerCore {
             storage,
             cached_head: head,
             cached_tail: tail,
@@ -37,16 +32,47 @@ pub fn new_spsc_with_initial_index<T: Send, const CAP: usize>(
     )
 }
 
-/// Owned producer endpoint backed by `Arc<RingStorage<T, CAP>>`.
-pub struct OwnedProducer<T, const CAP: usize> {
-    storage: Arc<RingStorage<T, CAP>>,
-    cached_head: Index,
-    cached_tail: Index,
+/// Allocates a new heap-backed native-index SPSC ring buffer and returns owned `(Producer, Consumer)` handles.
+pub fn new_spsc<T: Send, const CAP: usize>() -> (OwnedProducer<T, CAP>, OwnedConsumer<T, CAP>) {
+    new_spsc_with_initial_index(0)
+}
+
+/// Allocates a new heap-backed native-index SPSC ring buffer seeded at `initial_index`.
+pub fn new_spsc_with_initial_index<T: Send, const CAP: usize>(
+    initial_index: u64,
+) -> (OwnedProducer<T, CAP>, OwnedConsumer<T, CAP>) {
+    new_spsc_core(initial_index)
+}
+
+/// Allocates a new heap-backed 32-bit-indexed SPSC ring buffer and returns owned `(ProducerU32, ConsumerU32)` handles.
+pub fn new_spsc_u32<T: Send, const CAP: usize>(
+) -> (OwnedProducerU32<T, CAP>, OwnedConsumerU32<T, CAP>) {
+    new_spsc_u32_with_initial_index(0)
+}
+
+/// Allocates a new heap-backed 32-bit-indexed SPSC ring buffer seeded at `initial_index`.
+pub fn new_spsc_u32_with_initial_index<T: Send, const CAP: usize>(
+    initial_index: u32,
+) -> (OwnedProducerU32<T, CAP>, OwnedConsumerU32<T, CAP>) {
+    new_spsc_core(u64::from(initial_index))
+}
+
+/// Owned producer endpoint backed by `Arc<RingStorageCore<T, I, CAP>>`.
+pub struct OwnedProducerCore<T, I: RingIndex, const CAP: usize> {
+    storage: Arc<RingStorageCore<T, I, CAP>>,
+    cached_head: I,
+    cached_tail: I,
     metrics: ProducerMetrics,
     _not_sync: PhantomData<Cell<()>>,
 }
 
-impl<T, const CAP: usize> OwnedProducer<T, CAP> {
+/// Native-index owned producer alias.
+pub type OwnedProducer<T, const CAP: usize> = OwnedProducerCore<T, NativeIndex, CAP>;
+
+/// 32-bit-indexed owned producer alias.
+pub type OwnedProducerU32<T, const CAP: usize> = OwnedProducerCore<T, u32, CAP>;
+
+impl<T, I: RingIndex, const CAP: usize> OwnedProducerCore<T, I, CAP> {
     /// Attempts to push one element into the ring. Returns `Err(value)` if full.
     #[inline]
     pub fn try_push(&mut self, value: T) -> Result<(), T> {
@@ -75,7 +101,7 @@ impl<T, const CAP: usize> OwnedProducer<T, CAP> {
     /// Reserves up to `max_len` free writable slots for zero-copy two-segment population.
     #[cfg(not(loom))]
     #[inline]
-    pub fn write_grant(&mut self, max_len: usize) -> WriteGrant<'_, T, CAP> {
+    pub fn write_grant(&mut self, max_len: usize) -> WriteGrantCore<'_, T, I, CAP> {
         self.storage.write_grant_raw(
             &mut self.cached_head,
             &mut self.cached_tail,
@@ -116,22 +142,28 @@ impl<T, const CAP: usize> OwnedProducer<T, CAP> {
     }
 }
 
-impl<T, const CAP: usize> Drop for OwnedProducer<T, CAP> {
+impl<T, I: RingIndex, const CAP: usize> Drop for OwnedProducerCore<T, I, CAP> {
     fn drop(&mut self) {
         self.storage.release_half();
     }
 }
 
-/// Owned consumer endpoint backed by `Arc<RingStorage<T, CAP>>`.
-pub struct OwnedConsumer<T, const CAP: usize> {
-    storage: Arc<RingStorage<T, CAP>>,
-    cached_head: Index,
-    cached_tail: Index,
+/// Owned consumer endpoint backed by `Arc<RingStorageCore<T, I, CAP>>`.
+pub struct OwnedConsumerCore<T, I: RingIndex, const CAP: usize> {
+    storage: Arc<RingStorageCore<T, I, CAP>>,
+    cached_head: I,
+    cached_tail: I,
     metrics: ConsumerMetrics,
     _not_sync: PhantomData<Cell<()>>,
 }
 
-impl<T, const CAP: usize> OwnedConsumer<T, CAP> {
+/// Native-index owned consumer alias.
+pub type OwnedConsumer<T, const CAP: usize> = OwnedConsumerCore<T, NativeIndex, CAP>;
+
+/// 32-bit-indexed owned consumer alias.
+pub type OwnedConsumerU32<T, const CAP: usize> = OwnedConsumerCore<T, u32, CAP>;
+
+impl<T, I: RingIndex, const CAP: usize> OwnedConsumerCore<T, I, CAP> {
     /// Attempts to pop the oldest element from the ring. Returns `None` if empty.
     #[inline]
     pub fn try_pop(&mut self) -> Option<T> {
@@ -203,7 +235,7 @@ impl<T, const CAP: usize> OwnedConsumer<T, CAP> {
     /// Reserves up to `max_len` readable slots for zero-copy two-segment inspection and release.
     #[cfg(not(loom))]
     #[inline]
-    pub fn read_grant(&mut self, max_len: usize) -> ReadGrant<'_, T, CAP> {
+    pub fn read_grant(&mut self, max_len: usize) -> ReadGrantCore<'_, T, I, CAP> {
         self.storage.read_grant_raw(
             &mut self.cached_head,
             &mut self.cached_tail,
@@ -244,7 +276,7 @@ impl<T, const CAP: usize> OwnedConsumer<T, CAP> {
     }
 }
 
-impl<T, const CAP: usize> Drop for OwnedConsumer<T, CAP> {
+impl<T, I: RingIndex, const CAP: usize> Drop for OwnedConsumerCore<T, I, CAP> {
     fn drop(&mut self) {
         self.storage.release_half();
     }
